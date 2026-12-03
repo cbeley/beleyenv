@@ -66,6 +66,8 @@ if [[ $OSTYPE == 'darwin'* ]]; then
 
     ln -sf "$(pwd)/configs/io.datasette.llm/extra-openai-models.yaml" "$HOME/Library/Application Support/io.datasette.llm/"
     ./print.sh "llm cli configs installed!"
+
+    ./configScripts/setup-iterm2.sh
 else 
     ##### ChromeOS & Ubuntu Only Configs
     ./print.sh "Installing Linux Specific Configs"

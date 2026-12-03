@@ -61,6 +61,7 @@ brew install --cask gimp vlc docker
 
 # Replaces ./installScripts/installKitty/index.sh
 brew install --cask kitty
+brew install --cask iterm2
 
 # Replaces ./installScripts/install-lsd.sh
 brew install lsd
