@@ -28,6 +28,8 @@
 #   LMSTUDIO_HOST    default localhost
 #   LMSTUDIO_PORT    default 1234
 #   LMSTUDIO_TOKEN   API token if "Require Authentication" is on (default lmstudio)
+#   CLAUDE_LOCAL_PRINT_ENV=1  print the KEY=VALUE environment for claude and
+#                    exit instead of starting it (used by claude-local-box)
 
 set -euo pipefail
 
@@ -49,7 +51,9 @@ LMS="$(command -v lms || true)"
 [[ -z "$LMS" && -x "$HOME/.lmstudio/bin/lms" ]] && LMS="$HOME/.lmstudio/bin/lms"
 [[ -n "$LMS" ]] || die "lms CLI not found (expected on PATH or at ~/.lmstudio/bin/lms)"
 
-for tool in jq claude curl; do
+required=(jq curl)
+[[ "${CLAUDE_LOCAL_PRINT_ENV:-0}" == "1" ]] || required+=(claude)
+for tool in "${required[@]}"; do
     command -v "$tool" >/dev/null || die "$tool is required but not installed"
 done
 
@@ -215,17 +219,27 @@ compact=$(( ctx * 100000 / 131072 ))
 info "context ${ctx}, auto-compact at ${compact} tokens"
 
 # --- 4. Start Claude Code against LM Studio --------------------------------------
-exec env -u ANTHROPIC_API_KEY \
-    ANTHROPIC_BASE_URL="$base_url" \
-    ANTHROPIC_AUTH_TOKEN="${LMSTUDIO_TOKEN:-lmstudio}" \
-    CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
-    ANTHROPIC_MODEL="$api_model" \
-    ANTHROPIC_DEFAULT_OPUS_MODEL="$api_model" \
-    ANTHROPIC_DEFAULT_SONNET_MODEL="$api_model" \
-    ANTHROPIC_DEFAULT_HAIKU_MODEL="$api_model" \
-    CLAUDE_CODE_SUBAGENT_MODEL="$api_model" \
-    CLAUDE_CODE_MAX_CONTEXT_TOKENS="$ctx" \
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW="$compact" \
+claude_env=(
+    ANTHROPIC_BASE_URL="$base_url"
+    ANTHROPIC_AUTH_TOKEN="${LMSTUDIO_TOKEN:-lmstudio}"
+    CLAUDE_CODE_ATTRIBUTION_HEADER=0
+    ANTHROPIC_MODEL="$api_model"
+    ANTHROPIC_DEFAULT_OPUS_MODEL="$api_model"
+    ANTHROPIC_DEFAULT_SONNET_MODEL="$api_model"
+    ANTHROPIC_DEFAULT_HAIKU_MODEL="$api_model"
+    CLAUDE_CODE_SUBAGENT_MODEL="$api_model"
+    CLAUDE_CODE_MAX_CONTEXT_TOKENS="$ctx"
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW="$compact"
+)
+
+# Used by claude-local-box: print the environment (one KEY=VALUE per
+# line, the format of `docker run --env-file`) instead of starting claude.
+if [[ "${CLAUDE_LOCAL_PRINT_ENV:-0}" == "1" ]]; then
+    printf '%s\n' "${claude_env[@]}"
+    exit 0
+fi
+
+exec env -u ANTHROPIC_API_KEY "${claude_env[@]}" \
     claude \
     --settings '{"permissions":{"disableAutoMode":"disable","disableBypassPermissionsMode":"disable"}}' \
     "$@"

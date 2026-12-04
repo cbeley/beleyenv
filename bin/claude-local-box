@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+#
+# claude-local-box: claude-box against your LM Studio model (picked and
+# loaded like claude-local) instead of your Claude account.
+#
+#   claude-local-box [path] [-- claude args...]
+#
+# See claude-box for the full workflow.
+
+self="${BASH_SOURCE[0]}"
+while [[ -L "$self" ]]; do
+    target="$(readlink "$self")"
+    [[ "$target" == /* ]] && self="$target" || self="$(dirname "$self")/$target"
+done
+box="$(cd "$(dirname "$self")" && pwd -P)/claude-box"
+[[ -x "$box" ]] || box="$(command -v claude-box)" || { echo "claude-local-box: claude-box not found" >&2; exit 1; }
+exec "$box" --local "$@"
