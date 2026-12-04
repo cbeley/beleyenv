@@ -13,6 +13,10 @@
 # The ANTHROPIC_* variables are set only for the `claude` process started
 # here, so plain `claude` keeps using your Claude account.
 #
+# Local models misread instructions far more often than Claude, so auto mode
+# and bypassPermissions are disabled for these sessions: every file edit and
+# command still needs your approval.
+#
 # Environment overrides:
 #   LOCAL_MODEL      model key to use; skips the picker
 #   LOCAL_ALL_MODELS=1  also list models not trained for tool use
@@ -119,6 +123,9 @@ loaded_entry="$(jq -c --arg k "$model" \
 # LM Studio routes requests by the loaded instance's identifier, which
 # normally equals the model key but can differ (e.g. "key:2").
 api_model="$model"
+# The context the model will actually run with, so Claude Code sizes its
+# window (and compacts) correctly instead of assuming 1M for an unknown ID.
+effective_ctx="$ctx"
 
 if [[ -n "$loaded_entry" ]]; then
     loaded_ctx="$(jq -r '.contextLength // 0' <<<"$loaded_entry")"
@@ -131,6 +138,7 @@ if [[ -n "$loaded_entry" ]]; then
     else
         info "'$model' is already loaded (context ${loaded_ctx}); using it as is"
         api_model="${loaded_id:-$model}"
+        [[ "$loaded_ctx" -gt 0 ]] && effective_ctx="$loaded_ctx"
     fi
 fi
 
@@ -149,4 +157,7 @@ exec env -u ANTHROPIC_API_KEY \
     ANTHROPIC_DEFAULT_SONNET_MODEL="$api_model" \
     ANTHROPIC_DEFAULT_HAIKU_MODEL="$api_model" \
     CLAUDE_CODE_SUBAGENT_MODEL="$api_model" \
-    claude "$@"
+    CLAUDE_CODE_MAX_CONTEXT_TOKENS="$effective_ctx" \
+    claude \
+    --settings '{"permissions":{"disableAutoMode":"disable","disableBypassPermissionsMode":"disable"}}' \
+    "$@"
