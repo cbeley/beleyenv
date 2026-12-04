@@ -15,10 +15,11 @@
 #    works on a clone inside the sandbox, with sbx's default
 #    --dangerously-skip-permissions.
 # 5. On exit, commits anything Claude left uncommitted inside the sandbox,
-#    fetches the result, shows a diffstat and offers to keep it as the branch
-#    claude-box/<dir>-<timestamp>, then removes the sandbox.
+#    fetches the result, shows a diffstat and offers to switch the repo to it
+#    as the branch claude-box/<dir>-<timestamp>, then removes the sandbox.
 #
-# Apply the branch with: claude-box-accept [path] [branch]
+# Merge that branch back into the one you started from (and, for a folder
+# this script git-initialized, drop .git) with: claude-box-accept [path]
 #
 # Environment overrides (plus all of claude-local's):
 #   LOCAL_BOX_WIRE   sbx provider wire type: anthropic (default) or openai
@@ -195,15 +196,30 @@ git -C "$root" --no-pager diff --stat "$base_rev" "$result" >&2
 echo >&2
 
 branch="claude-box/${dir_name}-${stamp}"
+save_branch() {
+    git -C "$root" branch --no-track "$branch" "$result"
+    # claude-box-accept merges back into the branch the sandbox started from.
+    [[ -n "$base_ref" ]] && git -C "$root" config "branch.$branch.claudeBoxBase" "$base_ref"
+    sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"
+}
 while :; do
-    read -r -p "Keep the result as branch '$branch'? [y]es / [n]o, discard / [k]eep sandbox: " ans </dev/tty || ans=k
+    read -r -p "Switch to the result on branch '$branch'? [y]es / [b]ranch only / [n]o, discard / [k]eep sandbox: " ans </dev/tty || ans=k
     case "$ans" in
         y|Y|yes)
-            git -C "$root" branch --no-track "$branch" "$result"
-            sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"
+            save_branch
+            if git -C "$root" switch -q "$branch"; then
+                info "switched '$root' to '$branch'"
+            else
+                info "saved branch '$branch' but couldn't switch to it (local changes in the way?)"
+            fi
+            info "  accept:  claude-box-accept '$root'   (merges into '${base_ref:-?}' and deletes the branch)"
+            info "  undo:    git -C '$root' switch ${base_ref:-<branch>} && git -C '$root' branch -D $branch"
+            break ;;
+        b|B|branch)
+            save_branch
             info "saved as branch '$branch'"
             info "  review:  git -C '$root' diff $base_rev $branch"
-            info "  apply:   claude-box-accept '$root' $branch"
+            info "  accept:  claude-box-accept '$root' $branch"
             break ;;
         n|N|no)
             sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"

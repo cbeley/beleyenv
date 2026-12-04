@@ -5,9 +5,11 @@
 #
 #   claude-box-accept [path] [branch] [--keep-git]
 #
-# Merges <branch> (default: pick among claude-box/* branches, newest first)
-# into the checked-out branch of the repo at path (default .), fast-forward
-# when possible, and deletes the branch once merged.
+# Merges <branch> into the checked-out branch of the repo at path (default .),
+# fast-forward when possible, and deletes the branch once merged. With no
+# branch: if a claude-box/* branch is checked out (claude-local-box switched to
+# it), that one is merged back into the branch it started from; otherwise
+# pick among the claude-box/* branches, newest first.
 #
 # If claude-local-box created that repo with `git init` (it leaves a marker
 # in .git), it then offers to delete .git, leaving a plain folder with the
@@ -39,6 +41,11 @@ branch="${pos[1]:-}"
 root="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null)" || die "'$path' is not in a git repository"
 g() { git -C "$root" "$@"; }
 
+current="$(g symbolic-ref -q --short HEAD || true)"
+
+# On a claude-box branch (claude-local-box switched to it): accept that one.
+[[ -z "$branch" && "$current" == claude-box/* ]] && branch="$current"
+
 if [[ -z "$branch" ]]; then
     branches="$(g for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/claude-box/')"
     [[ -n "$branches" ]] || die "no claude-box/* branches in '$root'"
@@ -52,10 +59,17 @@ if [[ -z "$branch" ]]; then
     fi
 fi
 g rev-parse -q --verify "refs/heads/$branch" >/dev/null || die "no branch '$branch' in '$root'"
-
-current="$(g symbolic-ref -q --short HEAD)" || die "HEAD is detached; check out the branch to merge into first"
-[[ "$current" != "$branch" ]] || die "'$branch' is the checked-out branch"
 [[ -z "$(g status --porcelain)" ]] || die "'$root' has uncommitted changes; commit or stash them first"
+
+if [[ "$current" == "$branch" ]]; then
+    target="$(g config "branch.$branch.claudeBoxBase" || true)"
+    [[ -n "$target" ]] || die "don't know which branch '$branch' came from; switch to it and rerun"
+    g rev-parse -q --verify "refs/heads/$target" >/dev/null || die "base branch '$target' no longer exists"
+    g switch -q "$target" || die "couldn't switch to '$target'"
+    info "switched back to '$target'"
+    current="$target"
+fi
+[[ -n "$current" ]] || die "HEAD is detached; check out the branch to merge into first"
 
 g --no-pager diff --stat "HEAD...$branch" >&2
 if g merge -q --ff-only "$branch" 2>/dev/null; then
