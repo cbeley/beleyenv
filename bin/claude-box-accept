@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+#
+# claude-box-accept: apply a branch claude-local-box saved, then optionally
+# drop the git metadata.
+#
+#   claude-box-accept [path] [branch] [--keep-git]
+#
+# Merges <branch> (default: pick among claude-box/* branches, newest first)
+# into the checked-out branch of the repo at path (default .), fast-forward
+# when possible, and deletes the branch once merged.
+#
+# If claude-local-box created that repo with `git init` (it leaves a marker
+# in .git), it then offers to delete .git, leaving a plain folder with the
+# result. It never offers that for a repo it didn't create.
+
+set -euo pipefail
+
+die() { echo "claude-box-accept: $*" >&2; exit 1; }
+info() { echo "claude-box-accept: $*" >&2; }
+ask() {
+    local ans
+    read -r -p "$1 [y/N] " ans </dev/tty || return 1
+    [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+keep_git=0
+pos=()
+for a in "$@"; do
+    case "$a" in
+        --keep-git) keep_git=1 ;;
+        -h|--help) sed -n '3,/^$/s/^# \{0,1\}//p' "$0" >&2; exit 0 ;;
+        *) pos+=("$a") ;;
+    esac
+done
+path="${pos[0]:-.}"
+branch="${pos[1]:-}"
+
+[[ -d "$path" ]] || die "'$path' is not a directory"
+root="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null)" || die "'$path' is not in a git repository"
+g() { git -C "$root" "$@"; }
+
+if [[ -z "$branch" ]]; then
+    branches="$(g for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/claude-box/')"
+    [[ -n "$branches" ]] || die "no claude-box/* branches in '$root'"
+    if [[ "$(grep -c . <<<"$branches")" == "1" ]]; then
+        branch="$branches"
+    else
+        command -v fzf >/dev/null || die "several claude-box branches; name one:"$'\n'"$branches"
+        branch="$(fzf --prompt='accept> ' --height=40% --reverse \
+            --preview="git -C '$root' --no-pager log --oneline -10 {} && git -C '$root' --no-pager diff --stat HEAD...{}" \
+            <<<"$branches")" || die "no branch selected"
+    fi
+fi
+g rev-parse -q --verify "refs/heads/$branch" >/dev/null || die "no branch '$branch' in '$root'"
+
+current="$(g symbolic-ref -q --short HEAD)" || die "HEAD is detached; check out the branch to merge into first"
+[[ "$current" != "$branch" ]] || die "'$branch' is the checked-out branch"
+[[ -z "$(g status --porcelain)" ]] || die "'$root' has uncommitted changes; commit or stash them first"
+
+g --no-pager diff --stat "HEAD...$branch" >&2
+if g merge -q --ff-only "$branch" 2>/dev/null; then
+    info "fast-forwarded '$current' to '$branch'"
+else
+    info "'$current' has moved on since the sandbox started; a merge commit is needed."
+    ask "Merge '$branch' into '$current'?" || die "aborted"
+    g merge --no-edit "$branch" || die "merge stopped (conflicts?); resolve it, then rerun or delete '$branch' by hand"
+fi
+g branch -q -d "$branch" && info "deleted branch '$branch'"
+
+git_dir="$(cd "$root" && cd "$(g rev-parse --git-dir)" && pwd -P)"
+if [[ "$keep_git" == "0" && -f "$git_dir/claude-box-created" ]]; then
+    echo >&2
+    info "claude-local-box created the git repo in '$root'."
+    if ask "Delete '$git_dir' (all git history), keeping the files as they are now?"; then
+        [[ "$git_dir" == "$root/.git" ]] || die "unexpected git dir '$git_dir'; not deleting"
+        rm -rf "$git_dir"
+        info "removed .git; '$root' is a plain folder again"
+    fi
+fi

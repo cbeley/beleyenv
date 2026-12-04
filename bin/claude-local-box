@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+#
+# claude-local-box: run Claude Code in a Docker Sandbox (sbx) against your
+# LM Studio model, on a private clone of a git repo.
+#
+#   claude-local-box [path] [-- claude args...]
+#
+# 1. Picks and loads the model on the host exactly like claude-local (fzf
+#    picker, lms load, context sizing; LOCAL_MODEL etc. all apply).
+# 2. Registers LM Studio as the sbx model provider "lmstudio" and turns on
+#    sbx's experimental model selection.
+# 3. If path (default .) isn't in a git repo, offers to `git init` it and
+#    commit a snapshot (claude-box-accept can remove that .git later).
+# 4. Runs `sbx run --clone`: the host repo is mounted read-only and Claude
+#    works on a clone inside the sandbox, with sbx's default
+#    --dangerously-skip-permissions.
+# 5. On exit, commits anything Claude left uncommitted inside the sandbox,
+#    fetches the result, shows a diffstat and offers to keep it as the branch
+#    claude-box/<dir>-<timestamp>, then removes the sandbox.
+#
+# Apply the branch with: claude-box-accept [path] [branch]
+#
+# Environment overrides (plus all of claude-local's):
+#   LOCAL_BOX_WIRE   sbx provider wire type: anthropic (default) or openai
+#   LOCAL_BOX_NAME   sandbox name (default box-<dir>-<timestamp>)
+
+set -euo pipefail
+
+die() { echo "claude-local-box: $*" >&2; exit 1; }
+info() { echo "claude-local-box: $*" >&2; }
+ask() {  # ask <prompt>: true on y/yes
+    local ans
+    read -r -p "$1 [y/N] " ans </dev/tty || return 1
+    [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+PROVIDER="lmstudio"
+GIT_ID=(-c user.name=claude-box -c user.email=claude-box@localhost)
+
+path="."
+if [[ $# -gt 0 && "$1" != "--" ]]; then path="$1"; shift; fi
+[[ "${1:-}" == "--" ]] && shift
+claude_args=("$@")
+
+[[ -d "$path" ]] || die "'$path' is not a directory"
+path="$(cd "$path" && pwd -P)"
+
+command -v sbx >/dev/null || die "sbx is required (brew trust docker/tap && brew install docker/tap/sbx)"
+for tool in git jq; do
+    command -v "$tool" >/dev/null || die "$tool is required but not installed"
+done
+
+# claude-local lives next to this script; resolve symlinks to find it.
+self="${BASH_SOURCE[0]}"
+while [[ -L "$self" ]]; do
+    target="$(readlink "$self")"
+    [[ "$target" == /* ]] && self="$target" || self="$(dirname "$self")/$target"
+done
+claude_local="$(cd "$(dirname "$self")" && pwd -P)/claude-local"
+[[ -x "$claude_local" ]] || claude_local="$(command -v claude-local || true)"
+[[ -n "$claude_local" ]] || die "claude-local not found next to this script or on PATH"
+
+# --- 1. Make sure we have a git repo (main worktree) -----------------------------
+if ! root="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null)"; then
+    info "'$path' is not in a git repository; sbx clone mode needs one."
+    ask "Initialize git in '$path' and commit a snapshot of its current contents?" \
+        || die "aborted"
+    git -C "$path" init -q
+    git -C "$path" add -A
+    git -C "$path" "${GIT_ID[@]}" commit -q --allow-empty -m "claude-box: snapshot before sandbox"
+    # Lets claude-box-accept know this .git is ours to delete.
+    touch "$path/.git/claude-box-created"
+    root="$path"
+    info "created a git repo in '$path' (remove it later with claude-box-accept)"
+fi
+
+git_dir="$(git -C "$root" rev-parse --git-dir)"
+common_dir="$(git -C "$root" rev-parse --git-common-dir)"
+[[ "$(cd "$root" && cd "$git_dir" && pwd -P)" == "$(cd "$root" && cd "$common_dir" && pwd -P)" ]] \
+    || die "'$root' is a linked worktree; sbx clone mode only works from the main checkout"
+[[ "$root" == "$path" ]] || info "'$path' is inside '$root'; the whole repo will be cloned"
+
+git -C "$root" rev-parse -q --verify HEAD >/dev/null \
+    || die "'$root' has no commits yet; commit something first"
+if [[ -n "$(git -C "$root" status --porcelain)" ]]; then
+    info "warning: '$root' has uncommitted changes. The sandbox clones HEAD, so they won't be in it."
+    ask "Continue anyway?" || die "aborted"
+fi
+
+base_rev="$(git -C "$root" rev-parse HEAD)"
+base_ref="$(git -C "$root" symbolic-ref -q --short HEAD || true)"
+
+# --- 2. Pick and load the model on the host (same as claude-local) -------------
+env_out="$(CLAUDE_LOCAL_PRINT_ENV=1 "$claude_local")" || die "claude-local failed to set up the model"
+getenv() { sed -n "s/^$1=//p" <<<"$env_out" | head -n1; }
+base_url="$(getenv ANTHROPIC_BASE_URL)"
+model="$(getenv ANTHROPIC_MODEL)"
+[[ -n "$base_url" && -n "$model" ]] || die "couldn't read the model setup from claude-local"
+
+# --- 3. Register LM Studio as an sbx model provider ----------------------------
+sbx settings set platform.allowExperimentalFeatures true >/dev/null
+sbx settings set feature.model true >/dev/null
+
+wire="${LOCAL_BOX_WIRE:-anthropic}"
+want="$(jq -nc --arg url "${base_url%/}/v1" --arg wire "$wire" '{url: $url, wire: $wire, name: "LM Studio"}')"
+
+current="$(sbx settings get model.providers 2>/dev/null || true)"
+if [[ -z "${current//[[:space:]]/}" || "$current" == "null" ]]; then
+    current='{}'
+elif ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$current"; then
+    info "couldn't parse the current model.providers setting:"
+    printf '%s\n' "$current" >&2
+    ask "Replace it with just the '$PROVIDER' provider?" || die "aborted; set it by hand (see sbx docs)"
+    current='{}'
+fi
+if [[ "$(jq -c --arg p "$PROVIDER" '.[$p]' <<<"$current")" != "$want" ]]; then
+    merged="$(jq -c --arg p "$PROVIDER" --argjson v "$want" '.[$p] = $v' <<<"$current")"
+    sbx settings set model.providers "$merged" >/dev/null || die "failed to set model.providers"
+    info "registered sbx provider '$PROVIDER' -> ${base_url%/}/v1 ($wire)"
+fi
+# Only needed if LM Studio has "Require Authentication" on.
+if [[ -n "${LMSTUDIO_TOKEN:-}" ]]; then
+    printf '%s' "$LMSTUDIO_TOKEN" | sbx secret set "$PROVIDER" >/dev/null || info "warning: failed to store the LM Studio token"
+fi
+
+# --- 4. Run Claude in a clone-mode sandbox --------------------------------------
+dir_name="$(printf "%s" "$(basename "$root")" | tr -c 'A-Za-z0-9_.-' '-')"
+stamp="$(date +%Y%m%d-%H%M%S)"
+name="${LOCAL_BOX_NAME:-box-${dir_name}-${stamp}}"
+
+# Context settings claude-local derives; the model routing itself is sbx's.
+pass_env=()
+for k in CLAUDE_CODE_ATTRIBUTION_HEADER CLAUDE_CODE_MAX_CONTEXT_TOKENS CLAUDE_CODE_AUTO_COMPACT_WINDOW \
+         ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL \
+         CLAUDE_CODE_SUBAGENT_MODEL; do
+    v="$(getenv "$k")"
+    [[ -n "$v" ]] && pass_env+=(-e "$k=$v")
+done
+
+info "starting sandbox '$name' (model '$model' via '$PROVIDER') on a clone of '$root'"
+rc=0
+sbx run --clone --name "$name" --provider "$PROVIDER" --model "$model" \
+    ${pass_env[@]+"${pass_env[@]}"} \
+    claude "$root" ${claude_args[@]+-- "${claude_args[@]}"} || rc=$?
+[[ "$rc" == "0" ]] || info "sbx exited with status $rc"
+
+# --- 5. Bring the result back ----------------------------------------------------
+keep_hint() {
+    info "sandbox '$name' kept."
+    info "  resume:  sbx run --name $name"
+    info "  fetch:   git -C '$root' fetch sandbox-$name"
+    info "  remove:  sbx rm $name"
+}
+
+# Commit whatever Claude left uncommitted, so `git fetch` sees it. exec starts
+# the sandbox if needed and runs in its primary workspace (the clone).
+sbx exec "$name" sh -c '
+    [ "$(git rev-parse --show-toplevel 2>/dev/null)" != /run/sandbox/source ] || exit 3
+    git add -A && { git diff --cached --quiet ||
+        git -c user.name=claude-box -c user.email=claude-box@localhost \
+            commit -qm "claude-box: uncommitted changes at sandbox exit"; }
+' || info "warning: couldn't commit leftover changes inside the sandbox; uncommitted edits may be missing"
+
+git -C "$root" fetch -q "sandbox-$name" || { info "git fetch from the sandbox failed"; keep_hint; exit 1; }
+
+remote_refs="$(git -C "$root" for-each-ref --format='%(refname:short)' "refs/remotes/sandbox-$name/")"
+result=""
+[[ -n "$base_ref" ]] && grep -qxF "sandbox-$name/$base_ref" <<<"$remote_refs" && result="sandbox-$name/$base_ref"
+if [[ -z "$result" ]]; then
+    # Detached HEAD on the host, or Claude switched branches: pick among them.
+    changed="$(while read -r r; do
+        [[ -n "$r" && "$(git -C "$root" rev-parse "$r")" != "$base_rev" ]] && echo "$r"; done <<<"$remote_refs")"
+    if [[ "$(grep -c . <<<"$changed")" == "1" ]]; then
+        result="$changed"
+    elif [[ -n "$changed" ]] && command -v fzf >/dev/null; then
+        result="$(fzf --prompt='result branch> ' --height=40% --reverse <<<"$changed" || true)"
+    else
+        result="$(head -n1 <<<"${changed:-$remote_refs}")"
+    fi
+fi
+[[ -n "$result" ]] || { info "no branches found in the sandbox"; keep_hint; exit 1; }
+
+other="$(grep -vxF "$result" <<<"$remote_refs" | grep -v '/HEAD$' || true)"
+[[ -z "$other" ]] || info "the sandbox also has: $(tr '\n' ' ' <<<"$other")"
+
+if [[ "$(git -C "$root" rev-parse "$result")" == "$base_rev" ]]; then
+    info "no changes were made"
+    ask "Remove sandbox '$name'?" && { sbx rm -f "$name" >/dev/null; info "removed"; exit "$rc"; }
+    keep_hint; exit "$rc"
+fi
+
+echo >&2
+git -C "$root" --no-pager log --oneline "$base_rev..$result" >&2
+git -C "$root" --no-pager diff --stat "$base_rev" "$result" >&2
+echo >&2
+
+branch="claude-box/${dir_name}-${stamp}"
+while :; do
+    read -r -p "Keep the result as branch '$branch'? [y]es / [n]o, discard / [k]eep sandbox: " ans </dev/tty || ans=k
+    case "$ans" in
+        y|Y|yes)
+            git -C "$root" branch --no-track "$branch" "$result"
+            sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"
+            info "saved as branch '$branch'"
+            info "  review:  git -C '$root' diff $base_rev $branch"
+            info "  apply:   claude-box-accept '$root' $branch"
+            break ;;
+        n|N|no)
+            sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"
+            info "discarded"
+            break ;;
+        k|K|keep)
+            keep_hint
+            break ;;
+    esac
+done
+
+exit "$rc"
