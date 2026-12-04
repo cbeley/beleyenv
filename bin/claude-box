@@ -205,20 +205,29 @@ fi
 other="$(grep -vxF "$result" <<<"$remote_refs" | grep -v '/HEAD$' || true)"
 [[ -z "$other" ]] || info "the sandbox also has: $(tr '\n' ' ' <<<"$other")"
 
-if [[ "$(git -C "$root" rev-parse "$result")" == "$base_rev" ]]; then
+# Pin the result under a ref of our own right away: sbx can drop the
+# sandbox-<name> remote (and with it these remote-tracking refs) as soon as
+# the sandbox stops, e.g. while we wait at the prompt below.
+result_sha="$(git -C "$root" rev-parse --verify "$result^{commit}")"
+pin="refs/claude-box/$name"
+git -C "$root" update-ref "$pin" "$result_sha"
+
+if [[ "$result_sha" == "$base_rev" ]]; then
+    git -C "$root" update-ref -d "$pin"
     info "no changes were made"
     ask "Remove sandbox '$name'?" && { sbx rm -f "$name" >/dev/null; info "removed"; exit "$rc"; }
     keep_hint; exit "$rc"
 fi
 
 echo >&2
-git -C "$root" --no-pager log --oneline "$base_rev..$result" >&2
-git -C "$root" --no-pager diff --stat "$base_rev" "$result" >&2
+git -C "$root" --no-pager log --oneline "$base_rev..$result_sha" >&2
+git -C "$root" --no-pager diff --stat "$base_rev" "$result_sha" >&2
 echo >&2
 
 branch="claude-box/${dir_name}-${stamp}"
 save_branch() {
-    git -C "$root" branch --no-track "$branch" "$result"
+    git -C "$root" branch "$branch" "$result_sha"
+    git -C "$root" update-ref -d "$pin"
     # claude-box-accept merges back into the branch the sandbox started from.
     [[ -n "$base_ref" ]] && git -C "$root" config "branch.$branch.claudeBoxBase" "$base_ref"
     sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"
@@ -243,11 +252,14 @@ while :; do
             info "  accept:  claude-box-accept '$root' $branch"
             break ;;
         n|N|no)
+            git -C "$root" update-ref -d "$pin"
             sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"
             info "discarded"
             break ;;
         k|K|keep)
             keep_hint
+            info "  the result as of now is kept at $pin:"
+            info "    git -C '$root' switch -c $branch $pin && git -C '$root' update-ref -d $pin"
             break ;;
     esac
 done
