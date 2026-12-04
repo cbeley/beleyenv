@@ -4,8 +4,10 @@
 #
 #   claude-local [claude args...]
 #
-# Picks an LLM from those LM Studio has on disk (via fzf), loads it if needed,
-# then starts `claude` pointed at LM Studio's Anthropic-compatible endpoint.
+# Picks a tool-capable LLM from those LM Studio has on disk (via fzf), loads it
+# if needed, then starts `claude` pointed at LM Studio's Anthropic-compatible
+# endpoint. The LM Studio app does not need to be open: if nothing is serving,
+# the headless daemon (llmster) and the server are started from the CLI.
 # Every argument is passed through to `claude` (e.g. `claude-local -c`).
 #
 # The ANTHROPIC_* variables are set only for the `claude` process started
@@ -13,6 +15,7 @@
 #
 # Environment overrides:
 #   LOCAL_MODEL      model key to use; skips the picker
+#   LOCAL_ALL_MODELS=1  also list models not trained for tool use
 #   LOCAL_CTX        context length to load with (default 65536, clamped to
 #                    the model's maximum)
 #   LMSTUDIO_HOST    default localhost
@@ -42,6 +45,10 @@ server_up() { curl -sf -o /dev/null --max-time 2 "${base_url}/v1/models"; }
 
 if ! server_up; then
     info "LM Studio server not responding on ${base_url}; starting it..."
+    # Start LM Studio's headless core so the app never has to be opened.
+    # `daemon up` is a no-op when it's already running, and older lms
+    # versions without it fall back to `server start` launching the app.
+    "$LMS" daemon up >&2 2>/dev/null || true
     "$LMS" server start --port "$port" >&2 || die "failed to start LM Studio server"
     for _ in $(seq 1 20); do
         server_up && break
@@ -58,23 +65,29 @@ model="${LOCAL_MODEL:-}"
 if [[ -z "$model" ]]; then
     command -v fzf >/dev/null || die "fzf is required for the picker (or set LOCAL_MODEL)"
 
-    # Tool-trained models first; they are the ones that can drive Claude Code.
-    list="$(jq -r '
-        sort_by(if .trainedForToolUse then 0 else 1 end, .modelKey)[] | [
+    # Only tool-trained models can drive Claude Code, so hide the rest unless
+    # LOCAL_ALL_MODELS=1. Already-loaded models are marked with their context.
+    loaded_ctx_map="$("$LMS" ps --json 2>/dev/null \
+        | jq -c 'map({(.modelKey): .contextLength}) | add // {}' 2>/dev/null || echo '{}')"
+    list="$(jq -r --arg all "${LOCAL_ALL_MODELS:-0}" --argjson loaded "$loaded_ctx_map" '
+        map(select($all == "1" or .trainedForToolUse))
+        | sort_by(if .trainedForToolUse then 0 else 1 end, .modelKey)[] | [
             .modelKey,
             (if .trainedForToolUse then "tools" else "no-tools" end),
             (.paramsString // "?"),
             (.quantization.name // "?"),
             (.format // "?"),
             (((.sizeBytes // 0) / 1e9 * 10 | round / 10 | tostring) + "GB"),
-            ("ctx " + ((.maxContextLength // 0) | tostring))
+            ("ctx " + ((.maxContextLength // 0) | tostring)),
+            (if $loaded[.modelKey] then "[loaded " + ($loaded[.modelKey] | tostring) + "]" else "" end)
         ] | @tsv' <<<"$models_json")"
+    [[ -n "$list" ]] || die "no tool-capable LLMs downloaded (LOCAL_ALL_MODELS=1 to list all)"
     command -v column >/dev/null && list="$(column -t -s $'\t' <<<"$list")"
 
     export CLAUDE_LOCAL_MODELS_JSON="$models_json"
     model="$(fzf <<<"$list" \
         --prompt='model> ' \
-        --header='Pick an LM Studio model for Claude Code (no-tools models will struggle)' \
+        --header='Pick an LM Studio model for Claude Code' \
         --height=40% --reverse \
         --preview='jq --arg k {1} ".[] | select(.modelKey == \$k)" <<<"$CLAUDE_LOCAL_MODELS_JSON"' \
         --preview-window='right,50%,wrap' \
