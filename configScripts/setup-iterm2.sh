@@ -28,9 +28,11 @@ defaults write com.googlecode.iterm2 "Default Bookmark Guid" -string "$profileGu
 defaults write com.googlecode.iterm2 TabViewType -int 1
 defaults write com.googlecode.iterm2 HideTab -bool true
 
-# Panes: no title bars, dim inactive panes to show focus (kitty draws a colored border instead)
+# Panes: no title bars and no dimming of inactive panes.
+# The focused pane is the one with the solid cursor; inactive panes show a hollow one.
 defaults write com.googlecode.iterm2 ShowPaneTitles -bool false
-defaults write com.googlecode.iterm2 DimInactiveSplitPanes -bool true
+defaults write com.googlecode.iterm2 DimInactiveSplitPanes -bool false
+defaults write com.googlecode.iterm2 DimBackgroundWindows -bool false
 
 # Mouse (kitty: copy_on_select no, focus_follows_mouse no)
 defaults write com.googlecode.iterm2 CopySelection -bool false

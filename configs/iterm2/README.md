@@ -4,7 +4,7 @@
 that mirrors `../kitty.conf`: font, Solarized colors, cursor, bell, scrollback, and the
 `ctrl+shift` (`kitty_mod`) key bindings. `configScripts/setup-iterm2.sh` links it into
 `~/Library/Application Support/iTerm2/DynamicProfiles/`, makes it the default profile, and sets
-the app-wide preferences a profile can't hold (tab bar position, pane dimming, and so on).
+the app-wide preferences a profile can't hold (tab bar position, pane titles and dimming, and so on).
 
 The profile is read-only inside iTerm2. Change it by editing `beleyenv.json`, then restart iTerm2.
 
