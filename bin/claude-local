@@ -103,16 +103,27 @@ loaded="$("$LMS" ps --json 2>/dev/null || echo '[]')"
 loaded_entry="$(jq -c --arg k "$model" \
     '[.[] | select(.modelKey == $k or .identifier == $k)][0] // empty' <<<"$loaded" 2>/dev/null || true)"
 
+# LM Studio routes requests by the loaded instance's identifier, which
+# normally equals the model key but can differ (e.g. "key:2").
+api_model="$model"
+
 if [[ -n "$loaded_entry" ]]; then
     loaded_ctx="$(jq -r '.contextLength // 0' <<<"$loaded_entry")"
-    info "'$model' is already loaded (context ${loaded_ctx}); using it as is"
-    if [[ "$loaded_ctx" -gt 0 && "$loaded_ctx" -lt "$MIN_CTX" ]]; then
-        info "warning: loaded context ${loaded_ctx} < ${MIN_CTX}; Claude Code may overflow it." \
-            "Unload it (lms unload '$model') and rerun to reload with ${ctx}."
+    loaded_id="$(jq -r '.identifier // empty' <<<"$loaded_entry")"
+    if [[ "$loaded_ctx" -gt 0 && "$loaded_ctx" -lt "$MIN_CTX" && "$ctx" -gt "$loaded_ctx" ]]; then
+        # Too small for Claude Code's system prompt + tool schemas: reload.
+        info "'$model' is loaded with context ${loaded_ctx} (< ${MIN_CTX}); reloading with ${ctx}..."
+        "$LMS" unload "${loaded_id:-$model}" >&2 || die "failed to unload '${loaded_id:-$model}'"
+        loaded_entry=""
+    else
+        info "'$model' is already loaded (context ${loaded_ctx}); using it as is"
+        api_model="${loaded_id:-$model}"
     fi
-else
+fi
+
+if [[ -z "$loaded_entry" ]]; then
     info "loading '$model' with context ${ctx}..."
-    "$LMS" load "$model" -c "$ctx" -y >&2 || die "failed to load '$model'"
+    "$LMS" load "$model" -c "$ctx" --identifier "$model" -y >&2 || die "failed to load '$model'"
 fi
 
 # --- 4. Start Claude Code against LM Studio --------------------------------------
@@ -120,9 +131,9 @@ exec env -u ANTHROPIC_API_KEY \
     ANTHROPIC_BASE_URL="$base_url" \
     ANTHROPIC_AUTH_TOKEN="${LMSTUDIO_TOKEN:-lmstudio}" \
     CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
-    ANTHROPIC_MODEL="$model" \
-    ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
-    ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
-    ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" \
-    CLAUDE_CODE_SUBAGENT_MODEL="$model" \
+    ANTHROPIC_MODEL="$api_model" \
+    ANTHROPIC_DEFAULT_OPUS_MODEL="$api_model" \
+    ANTHROPIC_DEFAULT_SONNET_MODEL="$api_model" \
+    ANTHROPIC_DEFAULT_HAIKU_MODEL="$api_model" \
+    CLAUDE_CODE_SUBAGENT_MODEL="$api_model" \
     claude "$@"
