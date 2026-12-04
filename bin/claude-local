@@ -20,8 +20,11 @@
 # Environment overrides:
 #   LOCAL_MODEL      model key to use; skips the picker
 #   LOCAL_ALL_MODELS=1  also list models not trained for tool use
-#   LOCAL_CTX        context length to load with (default 65536, clamped to
-#                    the model's maximum)
+#   LOCAL_CTX        context length to load with (clamped to the model's max).
+#                    Default: the largest of 262144 / 196608 / 131072 whose
+#                    `lms load --estimate-only` GPU memory fits the budget.
+#   LOCAL_MEM_BUDGET_GIB  GPU memory budget for that choice (default 32; macOS
+#                    lets the GPU use ~75% of RAM, ~36 GiB on a 48 GB Mac)
 #   LMSTUDIO_HOST    default localhost
 #   LMSTUDIO_PORT    default 1234
 #   LMSTUDIO_TOKEN   API token if "Require Authentication" is on (default lmstudio)
@@ -31,7 +34,13 @@ set -euo pipefail
 die() { echo "claude-local: $*" >&2; exit 1; }
 info() { echo "claude-local: $*" >&2; }
 
-MIN_CTX=32768
+# Claude Code's auto-compact window can't go below 100k tokens, so the model
+# must be loaded well above that or LM Studio overflows first and Claude Code
+# has to emergency-compact.
+COMPACT_MIN=100000
+WARN_CTX=112640           # ~110k: below this compaction will misbehave
+CTX_CANDIDATES=(262144 196608 131072)
+FALLBACK_CTX=131072
 host="${LMSTUDIO_HOST:-localhost}"
 port="${LMSTUDIO_PORT:-1234}"
 base_url="http://${host}:${port}"
@@ -107,13 +116,68 @@ if [[ "$(jq -r '.trainedForToolUse // false' <<<"$entry")" != "true" ]]; then
     info "warning: '$model' is not trained for tool use; Claude Code's tool calls will likely fail"
 fi
 
-# --- 3. Load it (unless already loaded) ------------------------------------------
-ctx="${LOCAL_CTX:-65536}"
-[[ "$ctx" =~ ^[0-9]+$ ]] || die "LOCAL_CTX must be a number (got '$ctx')"
+# --- 3. Choose a context length and load ---------------------------------------
 max_ctx="$(jq -r '.maxContextLength // 0' <<<"$entry")"
-if [[ "$max_ctx" -gt 0 && "$ctx" -gt "$max_ctx" ]]; then
-    info "clamping context ${ctx} to the model's max of ${max_ctx}"
-    ctx="$max_ctx"
+cap() { [[ "$max_ctx" -gt 0 && "$1" -gt "$max_ctx" ]] && echo "$max_ctx" || echo "$1"; }
+
+timeout_cmd="$(command -v timeout || command -v gtimeout || true)"
+
+# GPU memory (GiB) LM Studio estimates for loading this model at a context.
+# Prints nothing if the estimate fails or times out. Only the number is used:
+# the "will fail to load based on your resource guardrails" line shows up
+# whenever another model is loaded, so it is ignored.
+estimate_gib() {
+    [[ -n "$timeout_cmd" ]] || return 0
+    # The full variant key and -y avoid an interactive "which variant?" prompt
+    # (seen hanging for qwen/qwen3-coder-30b); </dev/null in case one appears.
+    "$timeout_cmd" 20 "$LMS" load "$variant" -c "$1" --estimate-only -y </dev/null 2>&1 \
+        | awk 'tolower($0) ~ /estimated gpu memory/ {
+                 for (i = 1; i <= NF; i++) if ($i ~ /^[0-9.]+$/) {
+                     v = $i; u = tolower($(i+1))
+                     if (u ~ /^mi?b/) v /= 1024
+                     printf "%.1f\n", v; exit
+                 }
+               }' || true
+}
+
+if [[ -n "${LOCAL_CTX:-}" ]]; then
+    [[ "$LOCAL_CTX" =~ ^[0-9]+$ ]] || die "LOCAL_CTX must be a number (got '$LOCAL_CTX')"
+    ctx="$(cap "$LOCAL_CTX")"
+    [[ "$ctx" != "$LOCAL_CTX" ]] && info "clamping context ${LOCAL_CTX} to the model's max of ${max_ctx}"
+else
+    budget="${LOCAL_MEM_BUDGET_GIB:-32}"
+    [[ "$budget" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "LOCAL_MEM_BUDGET_GIB must be a number (got '$budget')"
+    variant="$(jq -r '.selectedVariant // .modelKey' <<<"$entry")"
+    [[ -n "$timeout_cmd" ]] || info "no timeout command found; skipping memory estimate"
+
+    ctx=""
+    tried=""
+    for c in "${CTX_CANDIDATES[@]}"; do
+        c="$(cap "$c")"
+        [[ " $tried " == *" $c "* ]] && continue   # several candidates capped to the same max
+        tried+=" $c"
+        gib="$(estimate_gib "$c")"
+        if [[ -z "$gib" ]]; then
+            ctx="$(cap "$FALLBACK_CTX")"
+            info "couldn't estimate memory for '$variant'; using context ${ctx}"
+            break
+        fi
+        if awk -v g="$gib" -v b="$budget" 'BEGIN { exit !(g <= b) }'; then
+            ctx="$c"
+            info "context ${c}: estimated ${gib} GiB (budget ${budget} GiB)"
+            break
+        fi
+        info "context ${c}: estimated ${gib} GiB, over the ${budget} GiB budget"
+    done
+    if [[ -z "$ctx" ]]; then
+        ctx="$(cap "$FALLBACK_CTX")"
+        info "warning: no candidate context fits ${budget} GiB; using ${ctx} anyway"
+    fi
+fi
+
+if [[ "$ctx" -lt "$WARN_CTX" ]]; then
+    info "warning: context ${ctx} is under ~110k. Claude Code can't compact below" \
+        "${COMPACT_MIN} tokens, so LM Studio may overflow and force emergency compaction."
 fi
 
 loaded="$("$LMS" ps --json 2>/dev/null || echo '[]')"
@@ -123,22 +187,18 @@ loaded_entry="$(jq -c --arg k "$model" \
 # LM Studio routes requests by the loaded instance's identifier, which
 # normally equals the model key but can differ (e.g. "key:2").
 api_model="$model"
-# The context the model will actually run with, so Claude Code sizes its
-# window (and compacts) correctly instead of assuming 1M for an unknown ID.
-effective_ctx="$ctx"
 
 if [[ -n "$loaded_entry" ]]; then
     loaded_ctx="$(jq -r '.contextLength // 0' <<<"$loaded_entry")"
     loaded_id="$(jq -r '.identifier // empty' <<<"$loaded_entry")"
-    if [[ "$loaded_ctx" -gt 0 && "$loaded_ctx" -lt "$MIN_CTX" && "$ctx" -gt "$loaded_ctx" ]]; then
-        # Too small for Claude Code's system prompt + tool schemas: reload.
-        info "'$model' is loaded with context ${loaded_ctx} (< ${MIN_CTX}); reloading with ${ctx}..."
+    if [[ "$loaded_ctx" -ge "$ctx" ]]; then
+        info "'$model' is already loaded with context ${loaded_ctx}; reusing it"
+        api_model="${loaded_id:-$model}"
+        ctx="$loaded_ctx"
+    else
+        info "'$model' is loaded with context ${loaded_ctx} (< ${ctx}); reloading..."
         "$LMS" unload "${loaded_id:-$model}" >&2 || die "failed to unload '${loaded_id:-$model}'"
         loaded_entry=""
-    else
-        info "'$model' is already loaded (context ${loaded_ctx}); using it as is"
-        api_model="${loaded_id:-$model}"
-        [[ "$loaded_ctx" -gt 0 ]] && effective_ctx="$loaded_ctx"
     fi
 fi
 
@@ -146,6 +206,13 @@ if [[ -z "$loaded_entry" ]]; then
     info "loading '$model' with context ${ctx}..."
     "$LMS" load "$model" -c "$ctx" --identifier "$model" -y >&2 || die "failed to load '$model'"
 fi
+
+# Compact at ~76% of the window (131072 -> 100000, 196608 -> 150000,
+# 262144 -> 200000) to leave room for the next turn and keep turns fast,
+# but never below Claude Code's 100k minimum.
+compact=$(( ctx * 100000 / 131072 ))
+(( compact < COMPACT_MIN )) && compact=$COMPACT_MIN
+info "context ${ctx}, auto-compact at ${compact} tokens"
 
 # --- 4. Start Claude Code against LM Studio --------------------------------------
 exec env -u ANTHROPIC_API_KEY \
@@ -157,7 +224,8 @@ exec env -u ANTHROPIC_API_KEY \
     ANTHROPIC_DEFAULT_SONNET_MODEL="$api_model" \
     ANTHROPIC_DEFAULT_HAIKU_MODEL="$api_model" \
     CLAUDE_CODE_SUBAGENT_MODEL="$api_model" \
-    CLAUDE_CODE_MAX_CONTEXT_TOKENS="$effective_ctx" \
+    CLAUDE_CODE_MAX_CONTEXT_TOKENS="$ctx" \
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW="$compact" \
     claude \
     --settings '{"permissions":{"disableAutoMode":"disable","disableBypassPermissionsMode":"disable"}}' \
     "$@"
