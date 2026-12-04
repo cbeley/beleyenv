@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+#
+# claude-local-container: run claude-local in a throwaway Docker container
+# that works on a copy of a folder.
+#
+#   claude-local-container <folder> [claude args...]
+#
+# The folder's contents are copied (not mounted) into /workspace in a fresh
+# container, and Claude Code runs there against your LM Studio model, picked
+# and loaded on the host exactly as claude-local does. Nothing the session
+# does touches the original folder. When Claude exits you choose to:
+#
+#   y  save /workspace next to the original, as <parent>/claude-result--<name>
+#      (claude-result--<name>-2, -3, ... if that already exists)
+#   n  throw the container away
+#   k  keep the stopped container to look at or resume later
+#
+# Because the session is sandboxed, permission prompts are skipped
+# (--dangerously-skip-permissions). The container still has network access,
+# including to the internet.
+#
+# Claude Code's config (~/.claude, session history for `-c`/`--resume`) lives
+# in the Docker volume "claude-local-container-config", shared by every run.
+# Reset it with: docker volume rm claude-local-container-config
+#
+# The image (Debian + git, ripgrep, python3, node, build tools, Claude Code)
+# is built on first use and rebuilt when this script's Dockerfile changes.
+#
+# Environment overrides (plus all of claude-local's, e.g. LOCAL_MODEL):
+#   LOCAL_CONTAINER_ASK=1      keep Claude Code's permission prompts
+#   LOCAL_CONTAINER_REBUILD=1  rebuild the image (e.g. to update Claude Code)
+
+set -euo pipefail
+
+die() { echo "claude-local-container: $*" >&2; exit 1; }
+info() { echo "claude-local-container: $*" >&2; }
+
+IMAGE="claude-local-container:latest"
+CONFIG_VOLUME="claude-local-container-config"
+
+[[ $# -ge 1 && "$1" != "-h" && "$1" != "--help" ]] || {
+    sed -n '3,/^$/s/^# \{0,1\}//p' "$0" >&2
+    exit 1
+}
+
+src="$1"
+shift
+[[ -d "$src" ]] || die "'$src' is not a directory"
+src_abs="$(cd "$src" && pwd -P)"
+[[ "$src_abs" != "/" ]] || die "refusing to copy /"
+name="$(basename "$src_abs")"
+parent="$(dirname "$src_abs")"
+
+command -v docker >/dev/null || die "docker is required but not installed"
+docker info >/dev/null 2>&1 || die "Docker isn't running (start Docker Desktop)"
+
+# claude-local lives next to this script; resolve symlinks to find it.
+self="${BASH_SOURCE[0]}"
+while [[ -L "$self" ]]; do
+    target="$(readlink "$self")"
+    [[ "$target" == /* ]] && self="$target" || self="$(dirname "$self")/$target"
+done
+claude_local="$(cd "$(dirname "$self")" && pwd -P)/claude-local"
+[[ -x "$claude_local" ]] || claude_local="$(command -v claude-local || true)"
+[[ -n "$claude_local" ]] || die "claude-local not found next to this script or on PATH"
+
+# --- 1. Build the image if missing or out of date -------------------------------
+read -r -d '' DOCKERFILE <<'DOCKERFILE' || true
+# syntax=docker/dockerfile:1
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl git jq ripgrep fd-find less procps file tree unzip \
+      openssh-client build-essential python3 python3-pip python3-venv nodejs npm \
+ && rm -rf /var/lib/apt/lists/* \
+ && ln -s /usr/bin/fdfind /usr/local/bin/fd
+
+RUN useradd -m -s /bin/bash claude \
+ && mkdir -p /workspace /home/claude/.claude-config \
+ && chown claude:claude /workspace /home/claude/.claude-config
+
+USER claude
+RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
+ && bash /tmp/install.sh \
+ && rm /tmp/install.sh \
+ && /home/claude/.local/bin/claude --version
+USER root
+
+ENV HOME=/home/claude \
+    USER=claude \
+    PATH=/home/claude/.local/bin:$PATH \
+    CLAUDE_CONFIG_DIR=/home/claude/.claude-config \
+    DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+# Runs as root: hand the copied files to the claude user, skip first-run
+# onboarding and the trust dialog, then drop privileges and start claude.
+COPY --chmod=755 <<'ENTRYPOINT' /usr/local/bin/entrypoint
+#!/bin/bash
+set -euo pipefail
+chown -R claude:claude /workspace "$CLAUDE_CONFIG_DIR"
+
+merge() {  # merge <file> <jq filter>
+    [[ -s "$1" ]] || echo '{}' > "$1"
+    jq "$2" "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+    chown claude:claude "$1"
+}
+merge "$CLAUDE_CONFIG_DIR/.claude.json" '
+    .hasCompletedOnboarding = true
+    | .bypassPermissionsModeAccepted = true
+    | .projects["/workspace"].hasTrustDialogAccepted = true
+    | .projects["/workspace"].hasCompletedProjectOnboarding = true'
+merge "$CLAUDE_CONFIG_DIR/settings.json" '.skipDangerousModePermissionPrompt = true'
+
+args=()
+[[ "${LOCAL_CONTAINER_ASK:-0}" == "1" ]] || args+=(--dangerously-skip-permissions)
+exec setpriv --reuid=claude --regid=claude --init-groups claude "${args[@]}" "$@"
+ENTRYPOINT
+
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/entrypoint"]
+DOCKERFILE
+
+dockerfile_sum="$(printf '%s' "$DOCKERFILE" | cksum | awk '{print $1}')"
+image_sum="$(docker image inspect "$IMAGE" \
+    --format '{{ index .Config.Labels "claude-local-container.sum" }}' 2>/dev/null || true)"
+
+if [[ "${LOCAL_CONTAINER_REBUILD:-0}" == "1" || "$image_sum" != "$dockerfile_sum" ]]; then
+    info "building image ${IMAGE}..."
+    build_args=(--label "claude-local-container.sum=${dockerfile_sum}" -t "$IMAGE")
+    [[ "${LOCAL_CONTAINER_REBUILD:-0}" == "1" ]] && build_args+=(--no-cache)
+    printf '%s\n' "$DOCKERFILE" | docker build "${build_args[@]}" - >&2 \
+        || die "image build failed"
+fi
+
+# --- 2. Pick and load the model on the host (same as claude-local) -------------
+env_file="$(mktemp "${TMPDIR:-/tmp}/claude-local-container.XXXXXX")"
+trap 'rm -f "$env_file"' EXIT
+
+CLAUDE_LOCAL_PRINT_ENV=1 "$claude_local" > "$env_file" \
+    || die "claude-local failed to set up the model"
+
+# LM Studio listens on the Mac's localhost; from the container that is
+# host.docker.internal.
+sed -E 's#^(ANTHROPIC_BASE_URL=https?://)(localhost|127\.0\.0\.1)([:/]|$)#\1host.docker.internal\3#' \
+    "$env_file" > "$env_file.new" && mv "$env_file.new" "$env_file"
+echo "LOCAL_CONTAINER_ASK=${LOCAL_CONTAINER_ASK:-0}" >> "$env_file"
+
+# --- 3. Create the container and copy the folder in ------------------------------
+safe_name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.-' '-')"
+ctr="claude-local-${safe_name}-$(date +%Y%m%d-%H%M%S)-${RANDOM}"
+
+# Docker Desktop provides host.docker.internal; plain Linux Docker needs it added.
+host_args=()
+[[ "$(uname -s)" == "Linux" ]] && host_args+=(--add-host=host.docker.internal:host-gateway)
+
+docker create -it \
+    --name "$ctr" \
+    --env-file "$env_file" \
+    ${host_args[@]+"${host_args[@]}"} \
+    -v "${CONFIG_VOLUME}:/home/claude/.claude-config" \
+    "$IMAGE" ${@+"$@"} >/dev/null \
+    || die "failed to create container"
+
+# Until the user decides, a stopped container is left behind on any exit, so
+# say where it is.
+decided=0
+cleanup() {
+    rm -f "$env_file"
+    if [[ "$decided" != "1" ]]; then
+        info "container '${ctr}' was left in place."
+        info "  resume:  docker start -ai ${ctr}"
+        info "  copy:    docker cp ${ctr}:/workspace <dest>"
+        info "  remove:  docker rm -f ${ctr}"
+    fi
+}
+trap cleanup EXIT
+
+info "copying ${src_abs} into ${ctr}:/workspace..."
+docker cp "${src_abs}/." "${ctr}:/workspace" >&2 || die "failed to copy files into the container"
+
+# --- 4. Run Claude Code -----------------------------------------------------------
+info "starting Claude Code in ${ctr}"
+rc=0
+docker start -ai "$ctr" || rc=$?
+[[ "$rc" == "0" ]] || info "container exited with status ${rc}"
+
+# --- 5. Save, discard or keep the result ------------------------------------------
+dest="${parent}/claude-result--${name}"
+n=2
+while [[ -e "$dest" ]]; do
+    dest="${parent}/claude-result--${name}-${n}"
+    n=$((n + 1))
+done
+
+while :; do
+    read -r -p "Save the result to ${dest}? [y]es / [n]o, discard / [k]eep container: " ans </dev/tty || ans=k
+    case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
+        y|yes)
+            docker cp "${ctr}:/workspace" "$dest" || die "copy out failed"
+            docker rm "$ctr" >/dev/null
+            decided=1
+            info "saved to ${dest}"
+            break ;;
+        n|no)
+            docker rm "$ctr" >/dev/null
+            decided=1
+            info "discarded"
+            break ;;
+        k|keep)
+            break ;;   # cleanup prints how to resume, copy or remove it
+    esac
+done
+
+exit "$rc"
