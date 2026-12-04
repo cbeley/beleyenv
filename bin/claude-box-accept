@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 #
-# claude-box-accept: apply a branch claude-local-box saved, then optionally
-# drop the git metadata.
+# claude-box-accept: apply a branch claude-box or claude-local-box saved,
+# then optionally drop the git metadata.
 #
 #   claude-box-accept [path] [branch] [--keep-git]
 #
 # Merges <branch> into the checked-out branch of the repo at path (default .),
 # fast-forward when possible, and deletes the branch once merged. With no
-# branch: if a claude-box/* branch is checked out (claude-local-box switched to
+# branch: if a claude-box/* branch is checked out (claude-box switched to
 # it), that one is merged back into the branch it started from; otherwise
 # pick among the claude-box/* branches, newest first.
 #
-# If claude-local-box created that repo with `git init` (it leaves a marker
+# If claude-box created that repo with `git init` (it leaves a marker
 # in .git), it then offers to delete .git, leaving a plain folder with the
 # result. It never offers that for a repo it didn't create.
 
@@ -43,7 +43,7 @@ g() { git -C "$root" "$@"; }
 
 current="$(g symbolic-ref -q --short HEAD || true)"
 
-# On a claude-box branch (claude-local-box switched to it): accept that one.
+# On a claude-box branch (claude-box switched to it): accept that one.
 [[ -z "$branch" && "$current" == claude-box/* ]] && branch="$current"
 
 if [[ -z "$branch" ]]; then
@@ -84,7 +84,7 @@ g branch -q -d "$branch" && info "deleted branch '$branch'"
 git_dir="$(cd "$root" && cd "$(g rev-parse --git-dir)" && pwd -P)"
 if [[ "$keep_git" == "0" && -f "$git_dir/claude-box-created" ]]; then
     echo >&2
-    info "claude-local-box created the git repo in '$root'."
+    info "claude-box created the git repo in '$root'."
     if ask "Delete '$git_dir' (all git history), keeping the files as they are now?"; then
         [[ "$git_dir" == "$root/.git" ]] || die "unexpected git dir '$git_dir'; not deleting"
         rm -rf "$git_dir"
