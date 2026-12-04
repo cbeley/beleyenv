@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+#
+# claude-local: run Claude Code against a model served locally by LM Studio.
+#
+#   claude-local [claude args...]
+#
+# Picks a tool-capable LLM from those LM Studio has on disk (via fzf), loads it
+# if needed, then starts `claude` pointed at LM Studio's Anthropic-compatible
+# endpoint. The LM Studio app does not need to be open: if nothing is serving,
+# the headless daemon (llmster) and the server are started from the CLI.
+# Every argument is passed through to `claude` (e.g. `claude-local -c`).
+#
+# The ANTHROPIC_* variables are set only for the `claude` process started
+# here, so plain `claude` keeps using your Claude account.
+#
+# Environment overrides:
+#   LOCAL_MODEL      model key to use; skips the picker
+#   LOCAL_ALL_MODELS=1  also list models not trained for tool use
+#   LOCAL_CTX        context length to load with (default 65536, clamped to
+#                    the model's maximum)
+#   LMSTUDIO_HOST    default localhost
+#   LMSTUDIO_PORT    default 1234
+#   LMSTUDIO_TOKEN   API token if "Require Authentication" is on (default lmstudio)
+
+set -euo pipefail
+
+die() { echo "claude-local: $*" >&2; exit 1; }
+info() { echo "claude-local: $*" >&2; }
+
+MIN_CTX=32768
+host="${LMSTUDIO_HOST:-localhost}"
+port="${LMSTUDIO_PORT:-1234}"
+base_url="http://${host}:${port}"
+
+LMS="$(command -v lms || true)"
+[[ -z "$LMS" && -x "$HOME/.lmstudio/bin/lms" ]] && LMS="$HOME/.lmstudio/bin/lms"
+[[ -n "$LMS" ]] || die "lms CLI not found (expected on PATH or at ~/.lmstudio/bin/lms)"
+
+for tool in jq claude curl; do
+    command -v "$tool" >/dev/null || die "$tool is required but not installed"
+done
+
+# --- 1. Make sure the LM Studio server is up -----------------------------------
+server_up() { curl -sf -o /dev/null --max-time 2 "${base_url}/v1/models"; }
+
+if ! server_up; then
+    info "LM Studio server not responding on ${base_url}; starting it..."
+    # Start LM Studio's headless core so the app never has to be opened.
+    # `daemon up` is a no-op when it's already running, and older lms
+    # versions without it fall back to `server start` launching the app.
+    "$LMS" daemon up >&2 2>/dev/null || true
+    "$LMS" server start --port "$port" >&2 || die "failed to start LM Studio server"
+    for _ in $(seq 1 20); do
+        server_up && break
+        sleep 0.5
+    done
+    server_up || die "LM Studio server did not come up on ${base_url}"
+fi
+
+# --- 2. Pick a model -------------------------------------------------------------
+models_json="$("$LMS" ls --llm --json)" || die "failed to list models (lms ls)"
+[[ "$(jq 'length' <<<"$models_json")" -gt 0 ]] || die "LM Studio has no LLMs downloaded"
+
+model="${LOCAL_MODEL:-}"
+if [[ -z "$model" ]]; then
+    command -v fzf >/dev/null || die "fzf is required for the picker (or set LOCAL_MODEL)"
+
+    # Only tool-trained models can drive Claude Code, so hide the rest unless
+    # LOCAL_ALL_MODELS=1. Already-loaded models are marked with their context.
+    loaded_ctx_map="$("$LMS" ps --json 2>/dev/null \
+        | jq -c 'map({(.modelKey): .contextLength}) | add // {}' 2>/dev/null || echo '{}')"
+    list="$(jq -r --arg all "${LOCAL_ALL_MODELS:-0}" --argjson loaded "$loaded_ctx_map" '
+        map(select($all == "1" or .trainedForToolUse))
+        | sort_by(if .trainedForToolUse then 0 else 1 end, .modelKey)[] | [
+            .modelKey,
+            (if .trainedForToolUse then "tools" else "no-tools" end),
+            (.paramsString // "?"),
+            (.quantization.name // "?"),
+            (.format // "?"),
+            (((.sizeBytes // 0) / 1e9 * 10 | round / 10 | tostring) + "GB"),
+            ("ctx " + ((.maxContextLength // 0) | tostring)),
+            (if $loaded[.modelKey] then "[loaded " + ($loaded[.modelKey] | tostring) + "]" else "" end)
+        ] | @tsv' <<<"$models_json")"
+    [[ -n "$list" ]] || die "no tool-capable LLMs downloaded (LOCAL_ALL_MODELS=1 to list all)"
+    command -v column >/dev/null && list="$(column -t -s $'\t' <<<"$list")"
+
+    export CLAUDE_LOCAL_MODELS_JSON="$models_json"
+    model="$(fzf <<<"$list" \
+        --prompt='model> ' \
+        --header='Pick an LM Studio model for Claude Code' \
+        --height=40% --reverse \
+        --preview='jq --arg k {1} ".[] | select(.modelKey == \$k)" <<<"$CLAUDE_LOCAL_MODELS_JSON"' \
+        --preview-window='right,50%,wrap' \
+        | awk '{print $1}')" || true
+    unset CLAUDE_LOCAL_MODELS_JSON
+    [[ -n "$model" ]] || die "no model selected"
+fi
+
+entry="$(jq -c --arg k "$model" '.[] | select(.modelKey == $k)' <<<"$models_json")"
+[[ -n "$entry" ]] || die "model '$model' is not downloaded in LM Studio (see: lms ls --llm)"
+
+if [[ "$(jq -r '.trainedForToolUse // false' <<<"$entry")" != "true" ]]; then
+    info "warning: '$model' is not trained for tool use; Claude Code's tool calls will likely fail"
+fi
+
+# --- 3. Load it (unless already loaded) ------------------------------------------
+ctx="${LOCAL_CTX:-65536}"
+[[ "$ctx" =~ ^[0-9]+$ ]] || die "LOCAL_CTX must be a number (got '$ctx')"
+max_ctx="$(jq -r '.maxContextLength // 0' <<<"$entry")"
+if [[ "$max_ctx" -gt 0 && "$ctx" -gt "$max_ctx" ]]; then
+    info "clamping context ${ctx} to the model's max of ${max_ctx}"
+    ctx="$max_ctx"
+fi
+
+loaded="$("$LMS" ps --json 2>/dev/null || echo '[]')"
+loaded_entry="$(jq -c --arg k "$model" \
+    '[.[] | select(.modelKey == $k or .identifier == $k)][0] // empty' <<<"$loaded" 2>/dev/null || true)"
+
+# LM Studio routes requests by the loaded instance's identifier, which
+# normally equals the model key but can differ (e.g. "key:2").
+api_model="$model"
+
+if [[ -n "$loaded_entry" ]]; then
+    loaded_ctx="$(jq -r '.contextLength // 0' <<<"$loaded_entry")"
+    loaded_id="$(jq -r '.identifier // empty' <<<"$loaded_entry")"
+    if [[ "$loaded_ctx" -gt 0 && "$loaded_ctx" -lt "$MIN_CTX" && "$ctx" -gt "$loaded_ctx" ]]; then
+        # Too small for Claude Code's system prompt + tool schemas: reload.
+        info "'$model' is loaded with context ${loaded_ctx} (< ${MIN_CTX}); reloading with ${ctx}..."
+        "$LMS" unload "${loaded_id:-$model}" >&2 || die "failed to unload '${loaded_id:-$model}'"
+        loaded_entry=""
+    else
+        info "'$model' is already loaded (context ${loaded_ctx}); using it as is"
+        api_model="${loaded_id:-$model}"
+    fi
+fi
+
+if [[ -z "$loaded_entry" ]]; then
+    info "loading '$model' with context ${ctx}..."
+    "$LMS" load "$model" -c "$ctx" --identifier "$model" -y >&2 || die "failed to load '$model'"
+fi
+
+# --- 4. Start Claude Code against LM Studio --------------------------------------
+exec env -u ANTHROPIC_API_KEY \
+    ANTHROPIC_BASE_URL="$base_url" \
+    ANTHROPIC_AUTH_TOKEN="${LMSTUDIO_TOKEN:-lmstudio}" \
+    CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
+    ANTHROPIC_MODEL="$api_model" \
+    ANTHROPIC_DEFAULT_OPUS_MODEL="$api_model" \
+    ANTHROPIC_DEFAULT_SONNET_MODEL="$api_model" \
+    ANTHROPIC_DEFAULT_HAIKU_MODEL="$api_model" \
+    CLAUDE_CODE_SUBAGENT_MODEL="$api_model" \
+    claude "$@"
