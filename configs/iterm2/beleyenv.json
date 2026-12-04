@@ -1,0 +1,376 @@
+{
+  "Profiles": [
+    {
+      "Name": "Beleyenv",
+      "Guid": "8C2B1F4E-6A3D-4E7B-9F1A-BE1E7E0C0DE5",
+      "Tags": [
+        "beleyenv"
+      ],
+      "Normal Font": "FantasqueSansMNFM-Regular 20",
+      "Use Non-ASCII Font": false,
+      "ASCII Ligatures": true,
+      "Use Bold Font": true,
+      "Use Italic Font": true,
+      "Draw Powerline Glyphs": true,
+      "Cursor Type": 2,
+      "Blinking Cursor": true,
+      "Use Separate Colors for Light and Dark Mode": false,
+      "Background Color": {
+        "Red Component": 0.0,
+        "Green Component": 0.168627,
+        "Blue Component": 0.211765,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Foreground Color": {
+        "Red Component": 0.513725,
+        "Green Component": 0.580392,
+        "Blue Component": 0.588235,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Bold Color": {
+        "Red Component": 0.513725,
+        "Green Component": 0.580392,
+        "Blue Component": 0.588235,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Use Bright Bold": false,
+      "Brighten Bold Text": false,
+      "Cursor Color": {
+        "Red Component": 0.576471,
+        "Green Component": 0.631373,
+        "Blue Component": 0.631373,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Cursor Text Color": {
+        "Red Component": 0.066667,
+        "Green Component": 0.066667,
+        "Blue Component": 0.066667,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Selection Color": {
+        "Red Component": 0.505882,
+        "Green Component": 0.564706,
+        "Blue Component": 0.560784,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Selected Text Color": {
+        "Red Component": 0.0,
+        "Green Component": 0.156863,
+        "Blue Component": 0.192157,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Use Selected Text Color": true,
+      "Link Color": {
+        "Red Component": 0.0,
+        "Green Component": 0.529412,
+        "Blue Component": 0.741176,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 0 Color": {
+        "Red Component": 0.027451,
+        "Green Component": 0.211765,
+        "Blue Component": 0.258824,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 1 Color": {
+        "Red Component": 0.862745,
+        "Green Component": 0.196078,
+        "Blue Component": 0.184314,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 2 Color": {
+        "Red Component": 0.521569,
+        "Green Component": 0.6,
+        "Blue Component": 0.0,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 3 Color": {
+        "Red Component": 0.709804,
+        "Green Component": 0.537255,
+        "Blue Component": 0.0,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 4 Color": {
+        "Red Component": 0.14902,
+        "Green Component": 0.545098,
+        "Blue Component": 0.823529,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 5 Color": {
+        "Red Component": 0.827451,
+        "Green Component": 0.211765,
+        "Blue Component": 0.509804,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 6 Color": {
+        "Red Component": 0.164706,
+        "Green Component": 0.631373,
+        "Blue Component": 0.596078,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 7 Color": {
+        "Red Component": 0.933333,
+        "Green Component": 0.909804,
+        "Blue Component": 0.835294,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 8 Color": {
+        "Red Component": 0.345098,
+        "Green Component": 0.431373,
+        "Blue Component": 0.458824,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 9 Color": {
+        "Red Component": 0.796078,
+        "Green Component": 0.294118,
+        "Blue Component": 0.086275,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 10 Color": {
+        "Red Component": 0.345098,
+        "Green Component": 0.431373,
+        "Blue Component": 0.458824,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 11 Color": {
+        "Red Component": 0.396078,
+        "Green Component": 0.482353,
+        "Blue Component": 0.513725,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 12 Color": {
+        "Red Component": 0.513725,
+        "Green Component": 0.580392,
+        "Blue Component": 0.588235,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 13 Color": {
+        "Red Component": 0.423529,
+        "Green Component": 0.443137,
+        "Blue Component": 0.768627,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 14 Color": {
+        "Red Component": 0.576471,
+        "Green Component": 0.631373,
+        "Blue Component": 0.631373,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Ansi 15 Color": {
+        "Red Component": 0.992157,
+        "Green Component": 0.964706,
+        "Blue Component": 0.890196,
+        "Alpha Component": 1,
+        "Color Space": "sRGB"
+      },
+      "Scrollback Lines": 2000,
+      "Unlimited Scrollback": false,
+      "Terminal Type": "xterm-256color",
+      "Option Key Sends": 0,
+      "Right Option Key Sends": 0,
+      "Silence Bell": true,
+      "Visual Bell": false,
+      "Flashing Bell": false,
+      "BM Growl": true,
+      "Send Bell Alert": true,
+      "Prompt Before Closing 2": 0,
+      "Custom Directory": "Advanced",
+      "AWDS Window Option": "No",
+      "AWDS Tab Option": "Recycle",
+      "AWDS Pane Option": "Recycle",
+      "Keyboard Map": {
+        "0x43-0x60000": {
+          "Action": 25,
+          "Text": "Copy\nCopy"
+        },
+        "0x56-0x60000": {
+          "Action": 25,
+          "Text": "Paste\nPaste"
+        },
+        "0x53-0x60000": {
+          "Action": 25,
+          "Text": "Paste Selection\nPaste Special.Paste Selection"
+        },
+        "0xf700-0x260000": {
+          "Action": 7,
+          "Text": ""
+        },
+        "0x4b-0x60000": {
+          "Action": 7,
+          "Text": ""
+        },
+        "0xf701-0x260000": {
+          "Action": 6,
+          "Text": ""
+        },
+        "0x4a-0x60000": {
+          "Action": 6,
+          "Text": ""
+        },
+        "0xf72c-0x60000": {
+          "Action": 9,
+          "Text": ""
+        },
+        "0xf72d-0x60000": {
+          "Action": 8,
+          "Text": ""
+        },
+        "0xf729-0x60000": {
+          "Action": 5,
+          "Text": ""
+        },
+        "0xf72b-0x60000": {
+          "Action": 4,
+          "Text": ""
+        },
+        "0x48-0x60000": {
+          "Action": 25,
+          "Text": "Copy Mode\nCopy Mode"
+        },
+        "0xd-0x60000": {
+          "Action": 29,
+          "Text": "8C2B1F4E-6A3D-4E7B-9F1A-BE1E7E0C0DE5"
+        },
+        "0xd-0xe0000": {
+          "Action": 28,
+          "Text": "8C2B1F4E-6A3D-4E7B-9F1A-BE1E7E0C0DE5"
+        },
+        "0x4e-0x60000": {
+          "Action": 26,
+          "Text": "8C2B1F4E-6A3D-4E7B-9F1A-BE1E7E0C0DE5"
+        },
+        "0x57-0x60000": {
+          "Action": 25,
+          "Text": "Close\nClose"
+        },
+        "0x7d-0x60000": {
+          "Action": 30,
+          "Text": ""
+        },
+        "0x7b-0x60000": {
+          "Action": 31,
+          "Text": ""
+        },
+        "0x46-0x60000": {
+          "Action": 67,
+          "Text": ""
+        },
+        "0x42-0x60000": {
+          "Action": 68,
+          "Text": ""
+        },
+        "0x52-0x60000": {
+          "Action": 25,
+          "Text": "Arrange Split Panes Evenly\nArrange Split Panes Evenly"
+        },
+        "0xf700-0x2e0000": {
+          "Action": 25,
+          "Text": "Move Divider Up\nResize Split Pane.Move Divider Up"
+        },
+        "0xf701-0x2e0000": {
+          "Action": 25,
+          "Text": "Move Divider Down\nResize Split Pane.Move Divider Down"
+        },
+        "0xf702-0x2e0000": {
+          "Action": 25,
+          "Text": "Move Divider Left\nResize Split Pane.Move Divider Left"
+        },
+        "0xf703-0x2e0000": {
+          "Action": 25,
+          "Text": "Move Divider Right\nResize Split Pane.Move Divider Right"
+        },
+        "0xf703-0x260000": {
+          "Action": 0,
+          "Text": ""
+        },
+        "0xf702-0x260000": {
+          "Action": 2,
+          "Text": ""
+        },
+        "0x54-0x60000": {
+          "Action": 27,
+          "Text": "8C2B1F4E-6A3D-4E7B-9F1A-BE1E7E0C0DE5"
+        },
+        "0x51-0x60000": {
+          "Action": 25,
+          "Text": "Close All Panes in Tab\nClose All Panes in Tab"
+        },
+        "0x3e-0x60000": {
+          "Action": 34,
+          "Text": ""
+        },
+        "0x3c-0x60000": {
+          "Action": 33,
+          "Text": ""
+        },
+        "0x54-0xe0000": {
+          "Action": 25,
+          "Text": "Edit Tab Title\nEdit Tab Title"
+        },
+        "0x4c-0x60000": {
+          "Action": 25,
+          "Text": "Maximize Active Pane\nMaximize Active Pane"
+        },
+        "0x2b-0x60000": {
+          "Action": 25,
+          "Text": "Make Text Bigger\nMake Text Bigger"
+        },
+        "0x5f-0x60000": {
+          "Action": 25,
+          "Text": "Make Text Smaller\nMake Text Smaller"
+        },
+        "0x7f-0x60000": {
+          "Action": 25,
+          "Text": "Make Text Normal Size\nMake Text Normal Size"
+        },
+        "0x45-0x60000": {
+          "Action": 25,
+          "Text": "Find URLs\nFind.Find URLs"
+        },
+        "0x50-0x60000": {
+          "Action": 25,
+          "Text": "Find All Smart Selection Matches\nFind.Find All Smart Selection  Matches"
+        },
+        "0xf70e-0x60000": {
+          "Action": 23,
+          "Text": ""
+        },
+        "0xf70d-0x60000": {
+          "Action": 25,
+          "Text": "Zoom\nZoom"
+        },
+        "0xf705-0x60000": {
+          "Action": 25,
+          "Text": "Settings…\nPreferences..."
+        },
+        "0xf728-0x60000": {
+          "Action": 25,
+          "Text": "Clear Buffer\nClear Buffer"
+        }
+      }
+    }
+  ]
+}
