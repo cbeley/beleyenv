@@ -3,9 +3,14 @@
 # claude-box: run Claude Code in a Docker Sandbox (sbx) on a private clone of
 # a git repo, then bring the result back as a branch.
 #
-#   claude-box [path] [-- claude args...]        your Claude account (Pro)
-#   claude-local-box [path] [-- claude args...]  your LM Studio model
+#   claude-box [--live] [path] [-- claude args...]        your Claude account
+#   claude-local-box [--live] [path] [-- claude args...]  your LM Studio model
 #                                                (= claude-box --local ...)
+#
+# --live (-l): skip the clone and the branch. sbx mounts path read-write, so
+# Claude's edits land on disk as it makes them; no git repo is needed, and the
+# sandbox is removed when Claude exits. The steps below are the default
+# (clone) mode.
 #
 # 1. Local mode only: picks and loads the model on the host exactly like
 #    claude-local (fzf picker, lms load, context sizing; LOCAL_MODEL etc. all
@@ -34,7 +39,14 @@
 set -euo pipefail
 
 local_mode=0
-if [[ "${1:-}" == "--local" ]]; then local_mode=1; shift; fi
+live=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --local) local_mode=1; shift ;;
+        -l|--live) live=1; shift ;;
+        *) break ;;
+    esac
+done
 prog="claude-box"
 [[ "$local_mode" == "1" ]] && prog="claude-local-box"
 
@@ -77,34 +89,42 @@ if [[ "$local_mode" == "1" ]]; then
 fi
 
 # --- 1. Make sure we have a git repo (main worktree) -----------------------------
-if ! root="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null)"; then
-    info "'$path' is not in a git repository; sbx clone mode needs one."
-    ask "Initialize git in '$path' and commit a snapshot of its current contents?" \
-        || die "aborted"
-    git -C "$path" init -q
-    git -C "$path" add -A
-    git -C "$path" "${GIT_ID[@]}" commit -q --allow-empty -m "claude-box: snapshot before sandbox"
-    # Lets claude-box-accept know this .git is ours to delete.
-    touch "$path/.git/claude-box-created"
+if [[ "$live" == "1" ]]; then
     root="$path"
-    info "created a git repo in '$path' (remove it later with claude-box-accept)"
+    if ! git -C "$path" rev-parse --show-toplevel >/dev/null 2>&1; then
+        info "warning: '$path' isn't in a git repo, so there's no history to undo Claude's edits with."
+        ask "Let Claude edit '$path' directly anyway?" || die "aborted"
+    fi
+else
+    if ! root="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null)"; then
+        info "'$path' is not in a git repository; sbx clone mode needs one."
+        ask "Initialize git in '$path' and commit a snapshot of its current contents?" \
+            || die "aborted"
+        git -C "$path" init -q
+        git -C "$path" add -A
+        git -C "$path" "${GIT_ID[@]}" commit -q --allow-empty -m "claude-box: snapshot before sandbox"
+        # Lets claude-box-accept know this .git is ours to delete.
+        touch "$path/.git/claude-box-created"
+        root="$path"
+        info "created a git repo in '$path' (remove it later with claude-box-accept)"
+    fi
+
+    git_dir="$(git -C "$root" rev-parse --git-dir)"
+    common_dir="$(git -C "$root" rev-parse --git-common-dir)"
+    [[ "$(cd "$root" && cd "$git_dir" && pwd -P)" == "$(cd "$root" && cd "$common_dir" && pwd -P)" ]] \
+        || die "'$root' is a linked worktree; sbx clone mode only works from the main checkout"
+    [[ "$root" == "$path" ]] || info "'$path' is inside '$root'; the whole repo will be cloned"
+
+    git -C "$root" rev-parse -q --verify HEAD >/dev/null \
+        || die "'$root' has no commits yet; commit something first"
+    if [[ -n "$(git -C "$root" status --porcelain)" ]]; then
+        info "warning: '$root' has uncommitted changes. The sandbox clones HEAD, so they won't be in it."
+        ask "Continue anyway?" || die "aborted"
+    fi
+
+    base_rev="$(git -C "$root" rev-parse HEAD)"
+    base_ref="$(git -C "$root" symbolic-ref -q --short HEAD || true)"
 fi
-
-git_dir="$(git -C "$root" rev-parse --git-dir)"
-common_dir="$(git -C "$root" rev-parse --git-common-dir)"
-[[ "$(cd "$root" && cd "$git_dir" && pwd -P)" == "$(cd "$root" && cd "$common_dir" && pwd -P)" ]] \
-    || die "'$root' is a linked worktree; sbx clone mode only works from the main checkout"
-[[ "$root" == "$path" ]] || info "'$path' is inside '$root'; the whole repo will be cloned"
-
-git -C "$root" rev-parse -q --verify HEAD >/dev/null \
-    || die "'$root' has no commits yet; commit something first"
-if [[ -n "$(git -C "$root" status --porcelain)" ]]; then
-    info "warning: '$root' has uncommitted changes. The sandbox clones HEAD, so they won't be in it."
-    ask "Continue anyway?" || die "aborted"
-fi
-
-base_rev="$(git -C "$root" rev-parse HEAD)"
-base_ref="$(git -C "$root" symbolic-ref -q --short HEAD || true)"
 
 run_args=()
 if [[ "$local_mode" == "1" ]]; then
@@ -142,7 +162,7 @@ if [[ "$local_mode" == "1" ]]; then
     fi
 fi
 
-# --- 4. Run Claude in a clone-mode sandbox --------------------------------------
+# --- 4. Run Claude in the sandbox ---------------------------------------------------
 dir_name="$(printf "%s" "$(basename "$root")" | tr -c 'A-Za-z0-9_.-' '-')"
 stamp="$(date +%Y%m%d-%H%M%S)"
 name="${CLAUDE_BOX_NAME:-${LOCAL_BOX_NAME:-box-${dir_name}-${stamp}}}"
@@ -156,11 +176,22 @@ if [[ "$local_mode" == "1" ]]; then
         v="$(getenv "$k")"
         [[ -n "$v" ]] && run_args+=(-e "$k=$v")
     done
-    info "starting sandbox '$name' (model '$model' via '$PROVIDER') on a clone of '$root'"
+    using="model '$model' via '$PROVIDER'"
 else
-    info "starting sandbox '$name' on a clone of '$root' (first time: sign in with /login)"
+    using="your Claude account"
 fi
 
+if [[ "$live" == "1" ]]; then
+    # Direct mode: path is mounted read-write; --rm drops the sandbox on exit.
+    info "starting sandbox '$name' ($using), editing '$root' live"
+    rc=0
+    sbx run --rm --name "$name" ${run_args[@]+"${run_args[@]}"} \
+        claude "$root" ${claude_args[@]+-- "${claude_args[@]}"} || rc=$?
+    [[ "$rc" == "0" ]] || info "sbx exited with status $rc"
+    exit "$rc"
+fi
+
+info "starting sandbox '$name' ($using) on a clone of '$root'"
 rc=0
 sbx run --clone --name "$name" ${run_args[@]+"${run_args[@]}"} \
     claude "$root" ${claude_args[@]+-- "${claude_args[@]}"} || rc=$?
