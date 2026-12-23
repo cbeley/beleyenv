@@ -6,20 +6,22 @@
 #   claude-box [--live [--keep]] [path] [-- claude args...]        your Claude account
 #   claude-local-box [--live [--keep]] [path] [-- claude args...]  your LM Studio model
 #                                                (= claude-box --local ...)
+#   claude-box --resume [name] [path] [-- claude args...]
 #
 # --live (-l): skip the clone and the branch. sbx mounts path read-write, so
 # Claude's edits land on disk as it makes them; no git repo is needed, and the
 # sandbox is removed when Claude exits, unless you add --keep (-k) to keep it
 # for later.
 #
-# --resume NAME [-- claude args...]: reattach to a kept sandbox (from --keep
-# or answering k at the exit prompt), continuing the last conversation
-# (claude -c) unless you pass other claude args. claude-local-box --resume
-# loads the model in LM Studio first (LOCAL_MODEL skips the picker).
+# --resume: reattach to a sandbox kept for path (default .), from --keep or
+# from answering k at the clone-mode exit prompt. With several, you pick one
+# (fzf); a name picks a specific one. It continues the last conversation
+# (claude -c) unless you pass other claude args, and works from either
+# command: a local-model sandbox gets the model it used loaded in LM Studio
+# first. A resumed clone sandbox ends with the usual exit prompt. Kept
+# sandboxes are tracked in ~/.local/state/claude-box/sandboxes.
 #
-# The steps below are the default
-# (clone) mode, where you choose whether to keep the sandbox at the exit
-# prompt.
+# The steps below are the default (clone) mode:
 #
 # 1. Local mode only: picks and loads the model on the host exactly like
 #    claude-local (fzf picker, lms load, context sizing; LOCAL_MODEL etc. all
@@ -50,21 +52,22 @@ set -euo pipefail
 local_mode=0
 live=0
 keep=0
-resume=""
+resume=0
+resume_name=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --local) local_mode=1; shift ;;
         -l|--live) live=1; shift ;;
         -k|--keep) keep=1; shift ;;
-        --resume) [[ $# -ge 2 ]] || { echo "--resume needs a sandbox name" >&2; exit 1; }
-                  resume="$2"; shift 2 ;;
+        --resume)
+            resume=1; shift
+            # An optional sandbox name: anything that isn't a flag or a folder.
+            if [[ $# -gt 0 && "$1" != -* && ! -d "$1" ]]; then resume_name="$1"; shift; fi ;;
         *) break ;;
     esac
 done
 prog="claude-box"
 [[ "$local_mode" == "1" ]] && prog="claude-local-box"
-[[ "$keep" == "0" || "$live" == "1" ]] \
-    || { echo "$prog: --keep goes with --live; in clone mode, answer k at the exit prompt" >&2; exit 1; }
 
 die() { echo "$prog: $*" >&2; exit 1; }
 info() { echo "$prog: $*" >&2; }
@@ -74,11 +77,16 @@ ask() {  # ask <prompt>: true on y/yes
     [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]]
 }
 
+[[ "$keep" == "0" || "$live" == "1" ]] \
+    || die "--keep goes with --live; in clone mode, answer k at the exit prompt"
+[[ "$resume" == "0" || "$live$keep" == "00" ]] \
+    || die "--resume reuses the sandbox's own mode; leave out --live/--keep"
+
 PROVIDER="lmstudio"
 GIT_ID=(-c user.name=claude-box -c user.email=claude-box@localhost)
 
 path="."
-if [[ -z "$resume" && $# -gt 0 && "$1" != "--" ]]; then path="$1"; shift; fi
+if [[ $# -gt 0 && "$1" != "--" ]]; then path="$1"; shift; fi
 [[ "${1:-}" == "--" ]] && shift
 claude_args=("$@")
 
@@ -86,13 +94,80 @@ claude_args=("$@")
 path="$(cd "$path" && pwd -P)"
 
 command -v sbx >/dev/null || die "sbx is required (brew trust docker/tap && brew install docker/tap/sbx)"
-tools=(git)
-[[ "$local_mode" == "1" ]] && tools+=(jq)
-for tool in "${tools[@]}"; do
-    command -v "$tool" >/dev/null || die "$tool is required but not installed"
-done
+command -v git >/dev/null || die "git is required but not installed"
+
+# --- Kept sandboxes ----------------------------------------------------------------
+# One line per sandbox that outlives a run, tab-separated, "-" for empty:
+#   name  root  mode(live|clone)  local(0|1)  model  base_rev  base_ref  stamp
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/claude-box"
+state="$state_dir/sandboxes"
+
+record_add() {  # record_add <fields...>
+    mkdir -p "$state_dir"
+    record_rm "$1"
+    local f out=()
+    for f in "$@"; do out+=("${f:--}"); done
+    (IFS=$'\t'; echo "${out[*]}") >> "$state"
+}
+record_rm() {  # record_rm <name>
+    [[ -f "$state" ]] || return 0
+    awk -F'\t' -v n="$1" '$1 != n' "$state" > "$state.tmp" && mv "$state.tmp" "$state"
+}
+remove_sandbox() {  # remove_sandbox <name>
+    sbx rm -f "$1" >/dev/null || info "warning: failed to remove sandbox '$1'"
+    record_rm "$1"
+}
+
+if [[ "$resume" == "1" ]]; then
+    # Records for this folder (or the repo it's in) whose sandbox still exists.
+    top="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || echo "$path")"
+    # sbx ls lists them in a table; if it fails, don't filter.
+    existing="$(sbx ls 2>/dev/null || true)"
+    check=1; [[ -n "$existing" ]] || check=0
+    # Forget sandboxes removed some other way (e.g. plain `sbx rm`).
+    if [[ "$check" == "1" && -f "$state" ]]; then
+        awk 'NR == FNR { for (i = 1; i <= NF; i++) alive[$i] = 1; next } $1 in alive' \
+            FS='[ \t]+' <(printf '%s\n' "$existing") FS='\t' "$state" > "$state.tmp" && mv "$state.tmp" "$state"
+    fi
+    candidates="$( [[ -f "$state" ]] && awk -v p="$path" -v t="$top" -v n="$resume_name" -v check="$check" '
+        NR == FNR { for (i = 1; i <= NF; i++) alive[$i] = 1; next }
+        (n != "" ? $1 == n : ($2 == p || $2 == t)) && (!check || ($1 in alive))
+    ' FS='[ \t]+' <(printf '%s\n' "$existing") FS='\t' "$state" | sort -t$'\t' -k8,8r || true)"
+
+    if [[ -z "$candidates" ]]; then
+        if [[ -n "$resume_name" ]]; then
+            # Not one we recorded (or sbx ls didn't list it): just reattach.
+            info "no record of '$resume_name'; reattaching without model setup or exit prompt"
+            [[ ${#claude_args[@]} -gt 0 ]] || claude_args=(-c)
+            exec sbx run --name "$resume_name" -- "${claude_args[@]}"
+        fi
+        die "no kept sandbox for '$path' (sbx ls lists all sandboxes)"
+    fi
+    if [[ "$(grep -c . <<<"$candidates")" == "1" ]]; then
+        rec="$candidates"
+    elif command -v fzf >/dev/null; then
+        rec="$(awk -F'\t' '{ printf "%s\t%s\t%s\n", $1, $3, ($4 == "1" ? $5 : "Claude account") }' <<<"$candidates" \
+            | column -t -s $'\t' \
+            | fzf --prompt='resume> ' --header='Kept sandboxes for this folder' --height=40% --reverse \
+            | awk 'NR == 1 { print $1 }')" || die "no sandbox selected"
+        [[ -n "$rec" ]] || die "no sandbox selected"
+        rec="$(awk -F'\t' -v n="$rec" '$1 == n' <<<"$candidates")"
+    else
+        rec="$(head -n1 <<<"$candidates")"
+        info "several kept sandboxes; resuming the newest (install fzf to choose)"
+    fi
+    IFS=$'\t' read -r name root mode local_mode model base_rev base_ref stamp <<<"$rec"
+    [[ "$model" == "-" ]] && model=""
+    [[ "$base_ref" == "-" ]] && base_ref=""
+    [[ "$mode" == "live" ]] && live=1
+    [[ "$local_mode" == "1" ]] && prog="claude-local-box"
+    # Load the same model it was created with.
+    [[ "$local_mode" == "1" && -z "${LOCAL_MODEL:-}" ]] && export LOCAL_MODEL="$model"
+    dir_name="$(printf "%s" "$(basename "$root")" | tr -c 'A-Za-z0-9_.-' '-')"
+fi
 
 if [[ "$local_mode" == "1" ]]; then
+    command -v jq >/dev/null || die "jq is required but not installed"
     # claude-local lives next to this script; resolve symlinks to find it.
     self="${BASH_SOURCE[0]}"
     while [[ -L "$self" ]]; do
@@ -105,8 +180,8 @@ if [[ "$local_mode" == "1" ]]; then
 fi
 
 # --- 1. Make sure we have a git repo (main worktree) -----------------------------
-if [[ -n "$resume" ]]; then
-    root="$path"   # unused: the sandbox already has its workspace
+if [[ "$resume" == "1" ]]; then
+    :   # the sandbox already has its workspace
 elif [[ "$live" == "1" ]]; then
     root="$path"
     if ! git -C "$path" rev-parse --show-toplevel >/dev/null 2>&1; then
@@ -178,14 +253,7 @@ if [[ "$local_mode" == "1" ]]; then
     if [[ -n "${LMSTUDIO_TOKEN:-}" ]]; then
         printf '%s' "$LMSTUDIO_TOKEN" | sbx secret set "$PROVIDER" >/dev/null || info "warning: failed to store the LM Studio token"
     fi
-fi
 
-# --- 4. Run Claude in the sandbox ---------------------------------------------------
-dir_name="$(printf "%s" "$(basename "$root")" | tr -c 'A-Za-z0-9_.-' '-')"
-stamp="$(date +%Y%m%d-%H%M%S)"
-name="${CLAUDE_BOX_NAME:-${LOCAL_BOX_NAME:-box-${dir_name}-${stamp}}}"
-
-if [[ "$local_mode" == "1" ]]; then
     run_args+=(--provider "$PROVIDER" --model "$model")
     # Context settings claude-local derives; the model routing itself is sbx's.
     for k in CLAUDE_CODE_ATTRIBUTION_HEADER CLAUDE_CODE_MAX_CONTEXT_TOKENS CLAUDE_CODE_AUTO_COMPACT_WINDOW \
@@ -196,59 +264,55 @@ if [[ "$local_mode" == "1" ]]; then
     done
     using="model '$model' via '$PROVIDER'"
 else
+    model=""
     using="your Claude account"
 fi
 
-if [[ -n "$resume" ]]; then
-    # The sandbox keeps the model/provider and mounts it was created with.
-    [[ ${#claude_args[@]} -gt 0 ]] || claude_args=(-c)
-    info "resuming sandbox '$resume'"
-    rc=0
-    sbx run --name "$resume" -- "${claude_args[@]}" || rc=$?
-    [[ "$rc" == "0" ]] || info "sbx exited with status $rc"
-    info "sandbox '$resume' is still there; remove it with: sbx rm -f $resume"
-    exit "$rc"
-fi
-
-if [[ "$live" == "1" ]]; then
-    # Direct mode: path is mounted read-write; --rm drops the sandbox on exit.
-    info "starting sandbox '$name' ($using), editing '$root' live"
-    rm_arg=(--rm)
-    [[ "$keep" == "1" ]] && rm_arg=()
-    rc=0
-    sbx run ${rm_arg[@]+"${rm_arg[@]}"} --name "$name" ${run_args[@]+"${run_args[@]}"} \
-        claude "$root" ${claude_args[@]+-- "${claude_args[@]}"} || rc=$?
-    [[ "$rc" == "0" ]] || info "sbx exited with status $rc"
-    if [[ "$keep" == "1" ]]; then
-        info "sandbox '$name' kept."
-        if [[ "$local_mode" == "1" ]]; then
-            info "  resume:  LOCAL_MODEL=$model claude-local-box --resume $name"
-        else
-            info "  resume:  claude-box --resume $name"
-        fi
-        info "  remove:  sbx rm -f $name"
-    fi
-    exit "$rc"
-fi
-
-info "starting sandbox '$name' ($using) on a clone of '$root'"
-rc=0
-sbx run --clone --name "$name" ${run_args[@]+"${run_args[@]}"} \
-    claude "$root" ${claude_args[@]+-- "${claude_args[@]}"} || rc=$?
-[[ "$rc" == "0" ]] || info "sbx exited with status $rc"
-
-# --- 5. Bring the result back ----------------------------------------------------
-keep_hint() {
+# --- 4. Run Claude in the sandbox ---------------------------------------------------
+resume_hint() {
     info "sandbox '$name' kept."
-    if [[ "$local_mode" == "1" ]]; then
-        info "  resume:  LOCAL_MODEL=$model claude-local-box --resume $name"
-    else
-        info "  resume:  claude-box --resume $name"
-    fi
-    info "  fetch:   git -C '$root' fetch sandbox-$name"
-    info "  remove:  sbx rm $name"
+    info "  resume:  cd '$root' && claude-box --resume"
+    [[ "$live" == "1" ]] || info "  fetch:   git -C '$root' fetch sandbox-$name"
+    info "  remove:  sbx rm -f $name"
 }
 
+rc=0
+if [[ "$resume" == "1" ]]; then
+    # The sandbox keeps the model/provider and mounts it was created with.
+    [[ ${#claude_args[@]} -gt 0 ]] || claude_args=(-c)
+    info "resuming sandbox '$name' ($using) for '$root'"
+    sbx run --name "$name" -- "${claude_args[@]}" || rc=$?
+    [[ "$rc" == "0" ]] || info "sbx exited with status $rc"
+    if [[ "$live" == "1" ]]; then resume_hint; exit "$rc"; fi
+    # A clone sandbox: fall through to the usual exit prompt.
+else
+    dir_name="$(printf "%s" "$(basename "$root")" | tr -c 'A-Za-z0-9_.-' '-')"
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    name="${CLAUDE_BOX_NAME:-${LOCAL_BOX_NAME:-box-${dir_name}-${stamp}}}"
+
+    if [[ "$live" == "1" ]]; then
+        # Direct mode: path is mounted read-write; --rm drops the sandbox on exit.
+        info "starting sandbox '$name' ($using), editing '$root' live"
+        rm_arg=(--rm)
+        if [[ "$keep" == "1" ]]; then
+            rm_arg=()
+            record_add "$name" "$root" live "$local_mode" "$model" "" "" "$stamp"
+        fi
+        sbx run ${rm_arg[@]+"${rm_arg[@]}"} --name "$name" ${run_args[@]+"${run_args[@]}"} \
+            claude "$root" ${claude_args[@]+-- "${claude_args[@]}"} || rc=$?
+        [[ "$rc" == "0" ]] || info "sbx exited with status $rc"
+        [[ "$keep" == "1" ]] && resume_hint
+        exit "$rc"
+    fi
+
+    info "starting sandbox '$name' ($using) on a clone of '$root'"
+    record_add "$name" "$root" clone "$local_mode" "$model" "$base_rev" "$base_ref" "$stamp"
+    sbx run --clone --name "$name" ${run_args[@]+"${run_args[@]}"} \
+        claude "$root" ${claude_args[@]+-- "${claude_args[@]}"} || rc=$?
+    [[ "$rc" == "0" ]] || info "sbx exited with status $rc"
+fi
+
+# --- 5. Bring the result back ----------------------------------------------------
 # Commit whatever Claude left uncommitted, so `git fetch` sees it. exec starts
 # the sandbox if needed and runs in its primary workspace (the clone).
 sbx exec "$name" sh -c '
@@ -258,7 +322,7 @@ sbx exec "$name" sh -c '
             commit -qm "claude-box: uncommitted changes at sandbox exit"; }
 ' || info "warning: couldn't commit leftover changes inside the sandbox; uncommitted edits may be missing"
 
-git -C "$root" fetch -q "sandbox-$name" || { info "git fetch from the sandbox failed"; keep_hint; exit 1; }
+git -C "$root" fetch -q "sandbox-$name" || { info "git fetch from the sandbox failed"; resume_hint; exit 1; }
 
 remote_refs="$(git -C "$root" for-each-ref --format='%(refname:short)' "refs/remotes/sandbox-$name/")"
 result=""
@@ -275,7 +339,7 @@ if [[ -z "$result" ]]; then
         result="$(head -n1 <<<"${changed:-$remote_refs}")"
     fi
 fi
-[[ -n "$result" ]] || { info "no branches found in the sandbox"; keep_hint; exit 1; }
+[[ -n "$result" ]] || { info "no branches found in the sandbox"; resume_hint; exit 1; }
 
 other="$(grep -vxF "$result" <<<"$remote_refs" | grep -v '/HEAD$' || true)"
 [[ -z "$other" ]] || info "the sandbox also has: $(tr '\n' ' ' <<<"$other")"
@@ -290,8 +354,8 @@ git -C "$root" update-ref "$pin" "$result_sha"
 if [[ "$result_sha" == "$base_rev" ]]; then
     git -C "$root" update-ref -d "$pin"
     info "no changes were made"
-    ask "Remove sandbox '$name'?" && { sbx rm -f "$name" >/dev/null; info "removed"; exit "$rc"; }
-    keep_hint; exit "$rc"
+    ask "Remove sandbox '$name'?" && { remove_sandbox "$name"; info "removed"; exit "$rc"; }
+    resume_hint; exit "$rc"
 fi
 
 echo >&2
@@ -305,7 +369,7 @@ save_branch() {
     git -C "$root" update-ref -d "$pin"
     # claude-box-accept merges back into the branch the sandbox started from.
     [[ -n "$base_ref" ]] && git -C "$root" config "branch.$branch.claudeBoxBase" "$base_ref"
-    sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"
+    remove_sandbox "$name"
 }
 while :; do
     read -r -p "Switch to the result on branch '$branch'? [y]es / [b]ranch only / [n]o, discard / [k]eep sandbox: " ans </dev/tty || ans=k
@@ -328,11 +392,11 @@ while :; do
             break ;;
         n|N|no)
             git -C "$root" update-ref -d "$pin"
-            sbx rm -f "$name" >/dev/null || info "warning: failed to remove sandbox '$name'"
+            remove_sandbox "$name"
             info "discarded"
             break ;;
         k|K|keep)
-            keep_hint
+            resume_hint
             info "  the result as of now is kept at $pin:"
             info "    git -C '$root' switch -c $branch $pin && git -C '$root' update-ref -d $pin"
             break ;;
