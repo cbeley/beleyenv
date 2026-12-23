@@ -134,10 +134,33 @@ if [[ "$resume" == "1" ]]; then
         (n != "" ? $1 == n : ($2 == p || $2 == t)) && (!check || ($1 in alive))
     ' FS='[ \t]+' <(printf '%s\n' "$existing") FS='\t' "$state" | sort -t$'\t' -k8,8r || true)"
 
+    if [[ -z "$candidates" && -z "$resume_name" ]]; then
+        # Not one we recorded (made by plain sbx, or before this script kept
+        # records): look for sandboxes whose WORKSPACE column is this folder.
+        # Rows look like: NAME AGENT STATUS [PORTS] /workspace/path CREATED
+        untracked="$(awk -v p="$path" -v t="$top" '
+            NR > 1 && NF > 0 {
+                ws = ""
+                for (i = 2; i < NF; i++) if (ws != "" || $i ~ /^\//) ws = (ws == "" ? $i : ws " " $i)
+                if (ws == p || ws == t) print $1
+            }' <<<"$existing")"
+        if [[ "$(grep -c . <<<"$untracked")" == "1" ]]; then
+            resume_name="$untracked"
+        elif [[ -n "$untracked" ]] && command -v fzf >/dev/null; then
+            resume_name="$(fzf --prompt='resume> ' --header='Sandboxes for this folder' --height=40% --reverse \
+                <<<"$untracked" | head -n1)" || die "no sandbox selected"
+        elif [[ -n "$untracked" ]]; then
+            resume_name="$(head -n1 <<<"$untracked")"
+            info "several sandboxes for this folder; resuming '$resume_name' (install fzf to choose)"
+        fi
+    fi
     if [[ -z "$candidates" ]]; then
         if [[ -n "$resume_name" ]]; then
-            # Not one we recorded (or sbx ls didn't list it): just reattach.
-            info "no record of '$resume_name'; reattaching without model setup or exit prompt"
+            # Not one we recorded: we don't know its mode or model, so just
+            # reattach. A local-model sandbox needs its model loaded in LM
+            # Studio; a clone sandbox's work comes back with git fetch.
+            info "reattaching '$resume_name' (not started by claude-box: no model setup or save prompt)"
+            info "  for a clone sandbox, afterwards: git fetch sandbox-$resume_name"
             [[ ${#claude_args[@]} -gt 0 ]] || claude_args=(-c)
             exec sbx run --name "$resume_name" -- "${claude_args[@]}"
         fi
