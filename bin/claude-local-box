@@ -3,7 +3,7 @@
 # claude-local-box: claude-box against your LM Studio model (picked and
 # loaded like claude-local) instead of your Claude account.
 #
-#   claude-local-box [--live] [path] [-- claude args...]
+#   claude-local-box [--live [--keep]] [path] [-- claude args...]
 #
 # See claude-box for the full workflow.
 

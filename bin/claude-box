@@ -3,14 +3,23 @@
 # claude-box: run Claude Code in a Docker Sandbox (sbx) on a private clone of
 # a git repo, then bring the result back as a branch.
 #
-#   claude-box [--live] [path] [-- claude args...]        your Claude account
-#   claude-local-box [--live] [path] [-- claude args...]  your LM Studio model
+#   claude-box [--live [--keep]] [path] [-- claude args...]        your Claude account
+#   claude-local-box [--live [--keep]] [path] [-- claude args...]  your LM Studio model
 #                                                (= claude-box --local ...)
 #
 # --live (-l): skip the clone and the branch. sbx mounts path read-write, so
 # Claude's edits land on disk as it makes them; no git repo is needed, and the
-# sandbox is removed when Claude exits. The steps below are the default
-# (clone) mode.
+# sandbox is removed when Claude exits, unless you add --keep (-k) to keep it
+# for later.
+#
+# --resume NAME [-- claude args...]: reattach to a kept sandbox (from --keep
+# or answering k at the exit prompt), continuing the last conversation
+# (claude -c) unless you pass other claude args. claude-local-box --resume
+# loads the model in LM Studio first (LOCAL_MODEL skips the picker).
+#
+# The steps below are the default
+# (clone) mode, where you choose whether to keep the sandbox at the exit
+# prompt.
 #
 # 1. Local mode only: picks and loads the model on the host exactly like
 #    claude-local (fzf picker, lms load, context sizing; LOCAL_MODEL etc. all
@@ -40,15 +49,22 @@ set -euo pipefail
 
 local_mode=0
 live=0
+keep=0
+resume=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --local) local_mode=1; shift ;;
         -l|--live) live=1; shift ;;
+        -k|--keep) keep=1; shift ;;
+        --resume) [[ $# -ge 2 ]] || { echo "--resume needs a sandbox name" >&2; exit 1; }
+                  resume="$2"; shift 2 ;;
         *) break ;;
     esac
 done
 prog="claude-box"
 [[ "$local_mode" == "1" ]] && prog="claude-local-box"
+[[ "$keep" == "0" || "$live" == "1" ]] \
+    || { echo "$prog: --keep goes with --live; in clone mode, answer k at the exit prompt" >&2; exit 1; }
 
 die() { echo "$prog: $*" >&2; exit 1; }
 info() { echo "$prog: $*" >&2; }
@@ -62,7 +78,7 @@ PROVIDER="lmstudio"
 GIT_ID=(-c user.name=claude-box -c user.email=claude-box@localhost)
 
 path="."
-if [[ $# -gt 0 && "$1" != "--" ]]; then path="$1"; shift; fi
+if [[ -z "$resume" && $# -gt 0 && "$1" != "--" ]]; then path="$1"; shift; fi
 [[ "${1:-}" == "--" ]] && shift
 claude_args=("$@")
 
@@ -89,7 +105,9 @@ if [[ "$local_mode" == "1" ]]; then
 fi
 
 # --- 1. Make sure we have a git repo (main worktree) -----------------------------
-if [[ "$live" == "1" ]]; then
+if [[ -n "$resume" ]]; then
+    root="$path"   # unused: the sandbox already has its workspace
+elif [[ "$live" == "1" ]]; then
     root="$path"
     if ! git -C "$path" rev-parse --show-toplevel >/dev/null 2>&1; then
         info "warning: '$path' isn't in a git repo, so there's no history to undo Claude's edits with."
@@ -181,13 +199,35 @@ else
     using="your Claude account"
 fi
 
+if [[ -n "$resume" ]]; then
+    # The sandbox keeps the model/provider and mounts it was created with.
+    [[ ${#claude_args[@]} -gt 0 ]] || claude_args=(-c)
+    info "resuming sandbox '$resume'"
+    rc=0
+    sbx run --name "$resume" -- "${claude_args[@]}" || rc=$?
+    [[ "$rc" == "0" ]] || info "sbx exited with status $rc"
+    info "sandbox '$resume' is still there; remove it with: sbx rm -f $resume"
+    exit "$rc"
+fi
+
 if [[ "$live" == "1" ]]; then
     # Direct mode: path is mounted read-write; --rm drops the sandbox on exit.
     info "starting sandbox '$name' ($using), editing '$root' live"
+    rm_arg=(--rm)
+    [[ "$keep" == "1" ]] && rm_arg=()
     rc=0
-    sbx run --rm --name "$name" ${run_args[@]+"${run_args[@]}"} \
+    sbx run ${rm_arg[@]+"${rm_arg[@]}"} --name "$name" ${run_args[@]+"${run_args[@]}"} \
         claude "$root" ${claude_args[@]+-- "${claude_args[@]}"} || rc=$?
     [[ "$rc" == "0" ]] || info "sbx exited with status $rc"
+    if [[ "$keep" == "1" ]]; then
+        info "sandbox '$name' kept."
+        if [[ "$local_mode" == "1" ]]; then
+            info "  resume:  LOCAL_MODEL=$model claude-local-box --resume $name"
+        else
+            info "  resume:  claude-box --resume $name"
+        fi
+        info "  remove:  sbx rm -f $name"
+    fi
     exit "$rc"
 fi
 
@@ -200,7 +240,11 @@ sbx run --clone --name "$name" ${run_args[@]+"${run_args[@]}"} \
 # --- 5. Bring the result back ----------------------------------------------------
 keep_hint() {
     info "sandbox '$name' kept."
-    info "  resume:  sbx run --name $name"
+    if [[ "$local_mode" == "1" ]]; then
+        info "  resume:  LOCAL_MODEL=$model claude-local-box --resume $name"
+    else
+        info "  resume:  claude-box --resume $name"
+    fi
     info "  fetch:   git -C '$root' fetch sandbox-$name"
     info "  remove:  sbx rm $name"
 }
