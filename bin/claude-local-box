@@ -3,9 +3,10 @@
 # claude-local-box: claude-box against your LM Studio model (picked and
 # loaded like claude-local) instead of your Claude account.
 #
-#   claude-local-box [path] [-- claude args...]
+#   claude-local-box [--live [--keep]] [path] [-- claude args...]
 #
-# See claude-box for the full workflow.
+# See claude-box for the full workflow. To come back to a kept sandbox, run
+# claude-box --resume (or claude-local-box --resume) in the project folder.
 
 self="${BASH_SOURCE[0]}"
 while [[ -L "$self" ]]; do
